@@ -26,7 +26,7 @@ import type { Attachment, BotRef, Conversation, Message, UploadFile, WidgetConfi
 import { BotFace } from './BotFace';
 import { ArrowIcon, CheckIcon, ChevronIcon, CloseIcon, MailIcon, PaperclipIcon, PersonIcon, SparkIcon } from './icons';
 import { useKeyboardInset } from './keyboard';
-import { linkParts } from './links';
+import { htmlBlocks, markdownBlocks, textBlocks, type Block, type Run } from './richText';
 import { defaultStrings, format, type ChatStrings } from './strings';
 import { makeTheme, type ChatTheme } from './theme';
 
@@ -745,7 +745,17 @@ function Bubble({
   const avatar = message ? (message.author.user?.avatar_url ?? bot?.avatar_url) : bot?.avatar_url;
   const botLook = asBot ? asBot.look : (bot?.look ?? fallbackBot?.look);
   const text = message ? (message.body_text ?? '') : (reply?.text ?? '');
-  const parts = useMemo(() => (mine ? null : linkParts(text)), [mine, text]);
+  // Team and AI replies are drawn from their HTML: body_text has lost every link's address.
+  const html = message && !mine ? message.body_html : '';
+  const streaming = reply !== undefined && !message;
+  const blocks = useMemo(() => {
+    if (streaming) {
+      return markdownBlocks(text, true);
+    }
+    const formatted = html ? htmlBlocks(html) : [];
+
+    return formatted.length > 0 ? formatted : textBlocks(text, !mine);
+  }, [html, mine, streaming, text]);
   const local = message?.id.startsWith('local-') === true;
   const action = message?.ai_action;
   const tools = reply?.tools ?? [];
@@ -790,7 +800,7 @@ function Bubble({
         </View>
       ) : null}
 
-      {text || reply ? (
+      {blocks.length > 0 || reply ? (
         <View
           style={[
             styles.msg,
@@ -799,23 +809,7 @@ function Bubble({
             local && styles.sendingMsg,
           ]}
         >
-          {text ? (
-            <Text style={[styles.msgText, mine && { color: theme.accentFg }]}>
-              {parts
-                ? parts.map((part, index) =>
-                    part.href ? (
-                      <Text key={index} accessibilityRole="link" style={styles.link} onPress={() => void Linking.openURL(part.href).catch(() => undefined)}>
-                        {part.text}
-                      </Text>
-                    ) : (
-                      part.text
-                    ),
-                  )
-                : text}
-            </Text>
-          ) : (
-            <Dots color={theme.ai} />
-          )}
+          {blocks.length > 0 ? <RichText ui={ui} blocks={blocks} color={mine ? theme.accentFg : theme.fg} /> : <Dots color={theme.ai} />}
         </View>
       ) : null}
 
@@ -855,6 +849,94 @@ function Bubble({
       {last && message ? <Text style={styles.meta}>{local ? strings.sending : clockTime(message.created_at)}</Text> : null}
     </View>
   );
+}
+
+/** A reply's paragraphs, lists, quotes and code, with tappable links. */
+function RichText({ ui, blocks, color }: { ui: Ui; blocks: Block[]; color: string }) {
+  return (
+    <View style={ui.styles.rich}>
+      {blocks.map((block, index) => (
+        <RichBlock key={index} ui={ui} block={block} color={color} />
+      ))}
+    </View>
+  );
+}
+
+function RichBlock({ ui, block, color }: { ui: Ui; block: Block; color: string }) {
+  const { theme, styles } = ui;
+
+  switch (block.type) {
+    case 'text':
+      return (
+        <Text style={[styles.msgText, { color }]}>
+          {block.runs.map((run, index) => (
+            <RichRun key={index} ui={ui} run={run} color={color} />
+          ))}
+        </Text>
+      );
+    case 'list':
+      return (
+        <View style={styles.list}>
+          {block.items.map((item, index) => (
+            <View key={index} style={styles.listItem}>
+              <Text style={[styles.msgText, styles.listMark, { color }]}>{block.ordered ? `${index + 1}.` : '•'}</Text>
+              <View style={[styles.rich, styles.flex]}>
+                {item.map((child, childIndex) => (
+                  <RichBlock key={childIndex} ui={ui} block={child} color={color} />
+                ))}
+              </View>
+            </View>
+          ))}
+        </View>
+      );
+    case 'quote':
+      return (
+        <View style={[styles.rich, styles.quote]}>
+          {block.blocks.map((child, index) => (
+            <RichBlock key={index} ui={ui} block={child} color={color === theme.fg ? theme.fg2 : color} />
+          ))}
+        </View>
+      );
+    case 'code':
+      return <Text style={[styles.pre, { color }]}>{block.text}</Text>;
+    case 'rule':
+      return <View style={[styles.rule, { backgroundColor: tint(color, 0.16) }]} />;
+  }
+}
+
+function RichRun({ ui, run, color }: { ui: Ui; run: Run; color: string }) {
+  const { styles } = ui;
+  const href = run.href;
+  const decoration = [run.underline || href ? 'underline' : '', run.strike ? 'line-through' : ''].filter(Boolean).join(' ');
+  const style = [
+    run.bold && styles.bold,
+    run.italic && styles.italic,
+    run.code && [styles.inlineCode, { backgroundColor: tint(color, 0.08) }],
+    decoration ? { textDecorationLine: decoration as 'underline' | 'line-through' | 'underline line-through' } : null,
+  ];
+
+  if (href) {
+    return (
+      <Text accessibilityRole="link" accessibilityHint={href.replace(/^mailto:/, '')} style={style} onPress={() => openLink(href)}>
+        {run.text}
+      </Text>
+    );
+  }
+
+  return decoration || run.bold || run.italic || run.code ? <Text style={style}>{run.text}</Text> : <>{run.text}</>;
+}
+
+function openLink(href: string): void {
+  Linking.openURL(href).catch(() => undefined);
+}
+
+/** A hex colour at `alpha`, for code and rules that follow the text colour. */
+function tint(hex: string, alpha: number): string {
+  const value = hex.replace('#', '');
+  const full = value.length === 3 ? value.replace(/./g, (c) => c + c) : value;
+  const n = parseInt(full, 16);
+
+  return Number.isNaN(n) ? `rgba(128,128,128,${alpha})` : `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${alpha})`;
 }
 
 function ActionCard({
@@ -1514,7 +1596,15 @@ function createStyles(t: ChatTheme) {
     msgThem: { backgroundColor: t.bg2 },
     msgAi: { backgroundColor: t.bg3, borderWidth: 1, borderColor: t.line },
     msgText: { fontSize: 13.5, lineHeight: 19.5, color: t.fg },
-    link: { textDecorationLine: 'underline' },
+    rich: { gap: 6 },
+    italic: { fontStyle: 'italic' },
+    inlineCode: { fontFamily: t.mono, fontSize: 12, borderRadius: 3 },
+    list: { gap: 2 },
+    listItem: { flexDirection: 'row' },
+    listMark: { minWidth: 18, paddingRight: 4 },
+    quote: { borderLeftWidth: 2, borderLeftColor: t.line2, paddingLeft: 8 },
+    pre: { fontFamily: t.mono, fontSize: 12, lineHeight: 17 },
+    rule: { height: 1, marginVertical: 3 },
     sendingMsg: { opacity: 0.7 },
     meta: { fontFamily: t.mono, fontSize: 10, color: t.fg4, marginTop: 3, marginHorizontal: 4 },
     tools: { gap: 4, marginBottom: 6 },

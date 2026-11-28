@@ -154,7 +154,7 @@ The chat keeps its composer above the keyboard by measuring where it sits on scr
 - **React Native's `<Modal>` on Android** is a separate window that gets no keyboard events, so the composer stays under the keyboard. Show the chat as a screen, or as a full-screen view over your app, instead.
 - **An iOS page sheet** (`presentationStyle="pageSheet"`, or a sheet-style navigation modal) starts below the top of the screen. Pass the sheet's distance from the top as `keyboardVerticalOffset`, or present it full screen.
 
-The home screen lists open conversations first, then finished ones, six at most. Finished conversations over 30 days old move under **See older conversations**. Web addresses and emails in replies become links with short labels (`example.com/orders/1042/tracking`). A reply an API key writes as one of your bots shows that bot's face and name, with the AI pill.
+The home screen lists open conversations first, then finished ones, six at most. Finished conversations over 30 days old move under **See older conversations**. Replies keep their formatting (paragraphs, lists, bold, italic, code, quotes), and their links can be tapped, as on the web. Web addresses and emails written out as text become links too, with short labels (`example.com/orders/1042/tracking`). A reply an API key writes as one of your bots shows that bot's face and name, with the AI pill.
 
 Tapping an attached image opens it inside the chat. On Android, the back button closes it.
 
@@ -179,6 +179,8 @@ await client.rateMessage(conversationId, messageId, 'up');
 ```
 
 Render messages with `message.client_id ?? message.id` as the key. That keeps a bubble mounted when its optimistic copy or streamed AI answer is replaced by the stored message.
+
+Draw a team or AI reply from `message.body_html`, not `body_text`. openDesk makes `body_text` by stripping the HTML's tags, so a link written with words ("see our returns policy") keeps its words and loses its address. `htmlBlocks(message.body_html)` turns the HTML into paragraphs, lists, quotes and code made of styled runs, each with an `href` when it's a link. `markdownBlocks(reply.text, true)` does the same for an AI answer that is still streaming.
 
 `homeConversations(conversations)` returns what the web widget's home screen shows, and how many more there are. `sortConversations` puts open conversations first. `state.teaser` is the latest unread reply, and `client.dismissTeaser()` hides it.
 

@@ -77,7 +77,10 @@ export function createMockDesk() {
   const messages: Record<string, Message[]> = {
     c1: [
       msg('c1', 'inbound', "I placed an order this morning but haven't received a confirmation email.", minutesAgo(50)),
-      msg('c1', 'outbound', 'Sorry about that, Jamie. I found your order and resent the confirmation. Can you check your inbox?', minutesAgo(45), { user: agent }),
+      msg('c1', 'outbound', '', minutesAgo(45), {
+        user: agent,
+        html: '<p>Sorry about that, Jamie. I found your order and resent the confirmation. Can you check your inbox? It\'s also under <a href="https://example.com/account/orders">Your orders</a>.</p>',
+      }),
       msg('c1', 'inbound', 'Got it now, thanks!', minutesAgo(42)),
     ],
   };
@@ -87,9 +90,9 @@ export function createMockDesk() {
     direction: Message['direction'],
     body: string,
     at = now(),
-    extra: Partial<Message['author']> & { ai?: boolean; ai_action?: Message['ai_action'] } = {},
+    extra: Partial<Message['author']> & { ai?: boolean; ai_action?: Message['ai_action']; html?: string } = {},
   ): Message {
-    const { ai, ai_action, ...author } = extra;
+    const { ai, ai_action, html, ...author } = extra;
 
     return {
       id: `m${++ids}`,
@@ -97,8 +100,9 @@ export function createMockDesk() {
       kind: 'reply',
       direction,
       author: { type: direction === 'inbound' ? 'contact' : author.bot ? 'system' : 'user', ...author },
-      body_text: body,
-      body_html: '',
+      // Like openDesk: body_text is body_html with every tag stripped, so a link keeps only its words.
+      body_text: html ? stripTags(html) : body,
+      body_html: html ?? '',
       attachments: null,
       created_at: at,
       ai,
@@ -138,7 +142,7 @@ export function createMockDesk() {
       push('live', { type: 'ai.reply.delta', data: { reply_id: replyId, ticket_id: ticket, text: word } });
       await sleep(40);
     }
-    const message = msg(ticket, 'outbound', text, now(), { bot, ai: true });
+    const message = msg(ticket, 'outbound', '', now(), { bot, ai: true, html: answerHtml });
     push('live', { type: 'ai.reply.ended', data: { reply_id: replyId, ticket_id: ticket, message_id: message.id } });
     deliver(message);
   }
@@ -260,10 +264,7 @@ export function createMockDesk() {
       };
       conversations.unshift(conversation);
       messages[id] = [first];
-      void aiAnswer(
-        id,
-        "Thanks for reaching out. Order confirmations usually arrive within 10 minutes. If yours hasn't, check your spam folder or share your order number and I'll look it up.",
-      );
+      void aiAnswer(id, answerMarkdown);
 
       return json({ conversation, message: first }, 201);
     }
@@ -318,9 +319,12 @@ export function createMockDesk() {
         msg(
           latestConversation(),
           'outbound',
-          'Quick follow-up: your order has shipped and should arrive on Friday. Track it at https://example.com/orders/1042/tracking?carrier=ups&ref=chat or write to orders@example.com.',
+          '',
           now(),
-          { user: agent },
+          {
+            user: agent,
+            html: '<p>Quick follow-up: your order has shipped and should arrive on <strong>Friday</strong>. <a href="https://example.com/orders/1042/tracking?carrier=ups">Track your parcel</a>, or write to orders@example.com.</p>',
+          },
         ),
       ),
     simulateKeyBotReply: () =>
@@ -418,6 +422,22 @@ class MockSocket implements RealtimeSocket {
   channel() {
     return new MockChannel(this.registry);
   }
+}
+
+/** The AI agent's answer as it streams (markdown with a citation marker) and as openDesk stores it. */
+const answerMarkdown =
+  "Thanks for reaching out. Order confirmations usually arrive within 10 minutes [1]. If yours hasn't, check your spam folder ([how to find it](https://example.com/help/email/spam)) or share your order number and I'll look it up.";
+const answerHtml =
+  '<p>Thanks for reaching out. Order confirmations usually arrive within 10 minutes. If yours hasn&#39;t, check your spam folder (<a href="https://example.com/help/email/spam">how to find it</a>) or share your order number and I&#39;ll look it up.</p><ul><li><a href="https://example.com/help/orders/confirmation-emails">Order confirmation emails</a></li></ul>';
+
+/** What openDesk's HTMLToText leaves: the words, without tags or link addresses. */
+function stripTags(html: string): string {
+  return html
+    .replace(/<\/(p|li|ul|div)>/g, '\n')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, '&')
+    .trim();
 }
 
 function json(data: unknown, status = 200): Response {

@@ -84,21 +84,27 @@ function isWebAddress(href: string): boolean {
   return url !== null && /^https?:$/.test(url.protocol) && /^[^.]+(?:\.[^.]+)+$/.test(url.host);
 }
 
-/** The text's addresses and emails as links with short labels, the rest as plain text. */
-export function linkParts(text: string): TextPart[] {
+/**
+ * The text's addresses and emails as links, the rest as plain text. With `shorten`, an address
+ * shows a short label; without it, exactly as written.
+ */
+export function linkParts(text: string, shorten = true): TextPart[] {
   if (!text || !/https?:|www\.|@/i.test(text)) {
     return text ? [{ text }] : [];
   }
   const hits: { start: number; end: number; href: string; label: string }[] = [];
-  for (const match of text.matchAll(URL_RE)) {
+  // exec loops rather than matchAll, which older Hermes builds lack.
+  const urls = new RegExp(URL_RE.source, 'gi');
+  for (let match = urls.exec(text); match; match = urls.exec(text)) {
     const raw = trimUrl(match[0]);
     const href = hrefOf(raw);
     if (isWebAddress(href)) {
-      hits.push({ start: match.index!, end: match.index! + raw.length, href, label: shortLabel(href) });
+      hits.push({ start: match.index, end: match.index + raw.length, href, label: shorten ? shortLabel(href) : raw });
     }
   }
-  for (const match of text.matchAll(EMAIL_RE)) {
-    const start = match.index!;
+  const emails = new RegExp(EMAIL_RE.source, 'g');
+  for (let match = emails.exec(text); match; match = emails.exec(text)) {
+    const start = match.index;
     const end = start + match[0].length;
     if (!hits.some((hit) => start < hit.end && end > hit.start)) {
       hits.push({ start, end, href: `mailto:${match[0]}`, label: match[0] });
