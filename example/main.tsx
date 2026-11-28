@@ -13,7 +13,12 @@ const client = new OpenDesk({
   socketFactory: desk.socketFactory,
 });
 
-const identity = { user_id: 'user-42', user_hash: 'preview', email: 'jamie@example.com', name: 'Jamie Rivera' };
+/**
+ * Anonymous by default, so the preview shows the email form and its verification notice
+ * (the mock widget requires an email). `?signed-in` identifies a known user instead.
+ */
+const signedIn = new URLSearchParams(window.location.search).has('signed-in');
+const identity = signedIn ? { user_id: 'user-42', user_hash: 'preview', email: 'jamie@example.com', name: 'Jamie Rivera' } : undefined;
 
 /** The browser's file dialog, standing in for expo-image-picker / expo-document-picker on a device. */
 function pickWebFile(): Promise<File | null> {
@@ -47,8 +52,16 @@ function Preview() {
         <aside className="controls">
           <h1>openDesk RN SDK preview</h1>
           <p>
-            <code>OpenDeskChat</code> through react-native-web against a mock openDesk. Start a conversation to see the bot stream an
-            answer, attach a file, or ask for a person after an AI answer.
+            <code>OpenDeskChat</code> through react-native-web against a mock openDesk. Leave an email, start a conversation to see the
+            bot stream an answer, attach a file, or ask for a person after an AI answer. Close the chat, then simulate a reply to see the
+            launcher preview it.
+          </p>
+          <p>
+            {signedIn ? (
+              <a href="?">Preview as an anonymous visitor</a>
+            ) : (
+              <a href="?signed-in">Preview as a signed-in user</a>
+            )}
           </p>
           <View style={styles.faces}>
             <BotFace size={64} />
@@ -57,6 +70,9 @@ function Preview() {
           </View>
           <button onClick={desk.simulateAgentReply}>Simulate an agent reply</button>
           <button onClick={desk.simulateAction}>Simulate an AI action to confirm</button>
+          <button onClick={desk.simulateKeyBotReply}>Simulate a reply from an API key's bot</button>
+          <button onClick={() => desk.simulateVerify()}>Simulate the visitor confirming their email</button>
+          <button onClick={() => desk.simulateVerify(true)}>Simulate confirming an address another contact has</button>
           <button onClick={() => setOpen((value) => !value)}>{open ? 'Close chat (show launcher)' : 'Open chat'}</button>
         </aside>
       </div>

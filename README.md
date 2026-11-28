@@ -2,9 +2,9 @@
 
 React Native SDK for [openDesk](https://opendesk.sh) live chat. It uses the same visitor API and realtime gateway as openDesk's web widget (`/widget/v1.js`), with no WebView:
 
-- `OpenDesk`: a headless client for the session, conversations, messages, attachments, AI streaming, handoff and unread counts
+- `OpenDesk`: a headless client for the session, conversations, messages, attachments, AI streaming, handoff, unread counts and email verification
 - `OpenDeskProvider` and hooks: `useConversations`, `useConversation`, `useUnreadCount` and `useOpenDeskState`
-- `OpenDeskChat` and `OpenDeskLauncher`: drop-in UI that mirrors the web widget. It reads the brand colour, radius, theme, bot, team and copy from your widget's settings, and is built only from React Native core components.
+- `OpenDeskChat` and `OpenDeskLauncher`: drop-in UI that mirrors the web widget, including its email form and verification notice, the reply preview by the launcher, and short links in replies. It reads the brand colour, radius, theme, bot, team and copy from your widget's settings, and is built only from React Native core components.
 
 ## Install
 
@@ -85,6 +85,38 @@ function useSupportIdentity() {
 
 When the user signs out, pass `null` (or call `support.shutdown()`) so the next person on the device never sees their conversations. If a different `user_id` signs in, the SDK drops the previous visitor by itself. Leave `identity` undefined for anonymous chat.
 
+A verified identity can also carry the user's account and contact fields, the same as the web widget's `identify` and `update`:
+
+```ts
+{
+  user_id, user_hash, email, name,
+  company: { id: 'acct_123' }, // your own id for their account: links the contact to the company with that external id
+  fields: { widget_plan: 'pro' }, // contact custom fields; only keys that start with widget_ are set
+}
+```
+
+Both need a valid `user_hash`, and openDesk never creates or renames a company from them. Pass a new `identity` object when a value changes; the provider sends it again on the same session.
+
+## Email and verification
+
+If the widget has **Require email** on, an anonymous visitor starts a session as usual and `OpenDeskChat` asks for their email (and name) before the first message. openDesk then emails them a link to confirm the address. The chat goes on while they haven't opened it, with a notice that says where the link went and lets them resend it. When they open the link, on the phone or anywhere else, the notice says the address is confirmed. If the address belongs to another contact, the chat moves to that contact, this device starts over as a new visitor, and the home screen says where the conversation went.
+
+The email is written in the language you pass as `locale` (`new OpenDesk({ …, locale: 'fr' })`). Without it, openDesk uses the brand's language, then the workspace's, then English.
+
+A signed-in user with a valid `user_hash` is verified already, and is never asked.
+
+In your own UI:
+
+```tsx
+import { needsEmail } from 'opendesk-react-native';
+
+const mustAsk = useOpenDeskState(needsEmail);
+await client.captureEmail(email, name); // saves it and sends the link
+await client.requestVerification(true); // "Resend email"; a 429 sets state.verify.note to 'wait'
+const verification = useOpenDeskState((state) => state.session?.verification); // { status, email, sent_at, resend_at }
+const notice = useOpenDeskState((state) => state.verify); // { busy, note, verifiedNow, closed, merged }
+```
+
 ## Show the chat
 
 ```tsx
@@ -103,6 +135,12 @@ import { OpenDeskChat, OpenDeskLauncher } from 'opendesk-react-native';
 <OpenDeskLauncher onPress={() => navigation.navigate('Support')} style={{ position: 'absolute', right: 20, bottom: 20 }} />
 ```
 
+The launcher shows the number of unread replies, and previews the team's latest one above itself, as the web widget does. A tap on the preview calls `onPress` and opens the chat on that conversation; its close button hides that reply's preview for good. Pass `teaser={false}` to turn the preview off, and `strings` to translate it.
+
+Unread counts come from openDesk, so they're still there after a relaunch. A conversation is read only while it's open on screen with the app in the foreground: openDesk then neither counts its replies unread nor emails them. `OpenDeskProvider` follows `AppState` for this; without the provider, call `support.setAppActive(state === 'active')` yourself.
+
+To open a conversation from a notification tap, call `support.showConversation(conversationId)` and show the chat: `OpenDeskChat` opens on it, or switches to it if it's already on screen.
+
 `OpenDeskChat` also takes these props:
 
 - `theme`: `'light' | 'dark' | 'auto'`, which overrides the widget setting
@@ -115,6 +153,8 @@ The chat keeps its composer above the keyboard by measuring where it sits on scr
 
 - **React Native's `<Modal>` on Android** is a separate window that gets no keyboard events, so the composer stays under the keyboard. Show the chat as a screen, or as a full-screen view over your app, instead.
 - **An iOS page sheet** (`presentationStyle="pageSheet"`, or a sheet-style navigation modal) starts below the top of the screen. Pass the sheet's distance from the top as `keyboardVerticalOffset`, or present it full screen.
+
+The home screen lists open conversations first, then finished ones, six at most. Finished conversations over 30 days old move under **See older conversations**. Web addresses and emails in replies become links with short labels (`example.com/orders/1042/tracking`). A reply an API key writes as one of your bots shows that bot's face and name, with the AI pill.
 
 Tapping an attached image opens it inside the chat. On Android, the back button closes it.
 
@@ -130,7 +170,9 @@ const client = useOpenDesk();
 await client.startConversation({ body, topic_id });
 await client.sendMessage(conversationId, { body, attachment_ids });
 const attachment = await client.upload({ uri, name, type }); // or a File/Blob on the web
-client.typing(conversationId);
+client.typing(conversationId); // throttled to one request every 3s
+await client.captureEmail(email, name);
+client.showConversation(conversationId);
 await client.requestHuman(conversationId); // after an AI answer
 await client.decideAction(conversationId, actionId, 'confirm');
 await client.rateMessage(conversationId, messageId, 'up');
@@ -138,17 +180,20 @@ await client.rateMessage(conversationId, messageId, 'up');
 
 Render messages with `message.client_id ?? message.id` as the key. That keeps a bubble mounted when its optimistic copy or streamed AI answer is replaced by the stored message.
 
+`homeConversations(conversations)` returns what the web widget's home screen shows, and how many more there are. `sortConversations` puts open conversations first. `state.teaser` is the latest unread reply, and `client.dismissTeaser()` hides it.
+
 ## Preview
 
 ```bash
 npm run example
 ```
 
-This runs `OpenDeskChat` in the browser on port 8774, through react-native-web, against a mock openDesk (`example/mockDesk.ts`). The mock covers AI streaming, tool checks, an AI action to confirm, agent typing, handoff, attachments and unread badges, and needs no server.
+This runs `OpenDeskChat` in the browser on port 8774, through react-native-web, against a mock openDesk (`example/mockDesk.ts`). The mock covers the email form and verification (including the move to another contact), AI streaming, tool checks, an AI action to confirm, agent typing, handoff, attachments, short links, a reply from an API key's bot, older conversations, and unread badges with the launcher's reply preview. It needs no server. The preview starts as an anonymous visitor; open it with `?signed-in` to chat as an identified user.
 
 ## Notes
 
 - Realtime uses Phoenix Channels (the `phoenix` package, 1.8+) on `<gateway_url>` and the topic `contact:<wid>:<contact_id>`. The 5-minute `ws_token` goes in Phoenix's `authToken` (the `Sec-WebSocket-Protocol` header; the gateway refuses it in the URL), is refreshed before every reconnect, and missed messages are re-fetched over REST after a drop.
+- The visitor's typing goes to `POST /v1/widget/conversations/{id}/typing`. The gateway ignores typing pushed on the socket.
 - If **Allowed sites** is set on the widget, openDesk checks the `Origin` header. Native requests send none, so check that your app can still reach the API.
 - The widget API has no push notifications for replies sent while the app is closed. Use openDesk webhooks (`message.created`) to your backend for those.
 

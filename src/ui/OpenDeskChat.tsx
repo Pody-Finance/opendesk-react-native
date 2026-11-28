@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AccessibilityInfo,
   ActivityIndicator,
   Animated,
   FlatList,
@@ -18,12 +19,14 @@ import {
   type StyleProp,
   type ViewStyle,
 } from 'react-native';
-import type { AIReply } from '../client';
+import { needsEmail, type AIReply } from '../client';
+import { homeConversations, isFinished, sortConversations } from '../conversations';
 import { useConversation, useConversations, useOpenDesk, useOpenDeskState } from '../react';
-import type { Attachment, Conversation, Message, UploadFile, WidgetConfig } from '../types';
+import type { Attachment, BotRef, Conversation, Message, UploadFile, WidgetConfig } from '../types';
 import { BotFace } from './BotFace';
-import { ArrowIcon, ChevronIcon, CloseIcon, PaperclipIcon, PersonIcon, SparkIcon } from './icons';
+import { ArrowIcon, CheckIcon, ChevronIcon, CloseIcon, MailIcon, PaperclipIcon, PersonIcon, SparkIcon } from './icons';
 import { useKeyboardInset } from './keyboard';
+import { linkParts } from './links';
 import { defaultStrings, format, type ChatStrings } from './strings';
 import { makeTheme, type ChatTheme } from './theme';
 
@@ -68,9 +71,15 @@ export function OpenDeskChat({
   strings: stringOverrides,
   keyboardVerticalOffset = 0,
 }: OpenDeskChatProps) {
-  const [conversationId, setConversationId] = useState<string | null>(initialConversationId ?? null);
+  const client = useOpenDesk();
+  const [conversationId, setConversationId] = useState<string | null>(
+    () => client.getState().requestedConversationId ?? initialConversationId ?? null,
+  );
   const [composing, setComposing] = useState(false);
   const config = useOpenDeskState((state) => state.config);
+  const requested = useOpenDeskState((state) => state.requestedConversationId);
+  const verify = useOpenDeskState((state) => state.verify);
+  const merged = verify.merged;
   const systemScheme = useColorScheme();
   const setting = themeSetting ?? config?.theme ?? 'auto';
   const scheme = setting === 'auto' ? (systemScheme === 'dark' ? 'dark' : 'light') : setting;
@@ -80,6 +89,40 @@ export function OpenDeskChat({
   const ui = useMemo(() => ({ theme, strings, styles, bot: config?.bot ?? null }), [theme, strings, styles, config?.bot]);
   const rootRef = useRef<View>(null);
   const keyboard = useKeyboardInset(rootRef, keyboardVerticalOffset);
+
+  // `showConversation` (a notification tap, the launcher's reply preview) opens that conversation.
+  useEffect(() => {
+    if (requested) {
+      setConversationId(requested);
+      setComposing(false);
+      client.showConversation(null);
+    }
+  }, [client, requested]);
+
+  // The visitor's chat moved to the contact whose address they confirmed: start over at home.
+  useEffect(() => {
+    if (merged !== null) {
+      setConversationId(null);
+      setComposing(false);
+    }
+  }, [merged]);
+
+  // Screen readers hear each verification outcome once, as the web widget announces it.
+  const announcement =
+    merged !== null
+      ? `${strings.verifiedNow}. ${format(strings.verifiedMerged, { email: merged })}`
+      : verify.verifiedNow
+        ? strings.verifiedNow
+        : verify.note === 'resent'
+          ? strings.verifyResent
+          : null;
+  const announced = useRef<string | null>(null);
+  useEffect(() => {
+    if (announcement && announcement !== announced.current) {
+      AccessibilityInfo.announceForAccessibility(announcement);
+    }
+    announced.current = announcement;
+  }, [announcement]);
 
   const inThread = conversationId !== null || composing;
 
@@ -138,7 +181,12 @@ function Home({
   const { conversations, ready, error } = useConversations();
   const unread = useOpenDeskState((state) => state.unread);
   const config = useOpenDeskState((state) => state.config);
+  const merged = useOpenDeskState((state) => state.verify.merged);
   const name = config?.title || config?.workspace_name || strings.support;
+  // The home screen lists the conversations that matter now; "See older conversations" shows them all.
+  const [showAll, setShowAll] = useState(false);
+  const home = useMemo(() => homeConversations(conversations), [conversations]);
+  const listed = showAll ? sortConversations(conversations) : home.shown;
 
   return (
     <View style={styles.flex}>
@@ -160,6 +208,8 @@ function Home({
       </View>
 
       <ScrollView style={styles.flex} contentContainerStyle={styles.homeBody}>
+        {merged !== null ? <VerifyNotice ui={ui} home /> : null}
+
         {!ready ? (
           error ? (
             <View style={styles.empty}>
@@ -176,8 +226,8 @@ function Home({
 
         {ready && conversations.length > 0 ? (
           <View style={styles.card}>
-            <Text style={styles.cardHead}>{strings.yourConversations}</Text>
-            {conversations.map((conversation, index) => (
+            <Text style={styles.cardHead}>{showAll ? strings.allConversations : strings.yourConversations}</Text>
+            {listed.map((conversation, index) => (
               <ConversationRow
                 key={conversation.id}
                 ui={ui}
@@ -187,6 +237,15 @@ function Home({
                 onOpen={onOpen}
               />
             ))}
+            {showAll || home.hidden > 0 ? (
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => setShowAll(!showAll)}
+                style={({ pressed }) => [styles.linkRow, styles.convBorder, pressed && { backgroundColor: theme.bg3 }]}
+              >
+                <Text style={styles.moreText}>{showAll ? strings.backHome : strings.olderConversations}</Text>
+              </Pressable>
+            ) : null}
           </View>
         ) : null}
 
@@ -236,7 +295,7 @@ const ConversationRow = memo(function ConversationRow({
   onOpen: (id: string) => void;
 }) {
   const { theme, strings, styles } = ui;
-  const open = conversation.status === 'open' || conversation.status === 'pending';
+  const open = !isFinished(conversation);
 
   return (
     <Pressable
@@ -293,6 +352,7 @@ function Thread({
   const client = useOpenDesk();
   const config = useOpenDeskState((state) => state.config);
   const { messages, aiReplies, typing, conversation } = useConversation(conversationId);
+  const emailFirst = useOpenDeskState(needsEmail);
   const [draft, setDraft] = useState('');
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [uploadingName, setUploadingName] = useState<string | null>(null);
@@ -311,6 +371,7 @@ function Thread({
   const topics = config?.topics ?? [];
   const topic = topics.find((t) => t.id === topicId) ?? null;
   const needsTopic = conversationId === null && topics.length > 0 && topic === null;
+  const blocked = emailFirst || needsTopic;
   const name = config?.title || config?.workspace_name || strings.support;
   const lastMessage = messages[messages.length - 1];
   const lastAiIndex = lastIndexWhere(messages, (m) => m.ai === true);
@@ -338,7 +399,7 @@ function Thread({
     [client, strings.handoffFailed],
   );
 
-  const ready = (draft.trim().length > 0 || attachments.length > 0) && !sending && uploadingName === null && !needsTopic;
+  const ready = (draft.trim().length > 0 || attachments.length > 0) && !sending && uploadingName === null && !blocked;
 
   const send = useCallback(async () => {
     if (!ready) {
@@ -434,7 +495,8 @@ function Thread({
 
       {rows.length === 0 ? (
         <ScrollView style={styles.flex} contentContainerStyle={styles.emptyScroll} keyboardShouldPersistTaps="handled">
-          {needsTopic ? (
+          {emailFirst ? <Capture ui={ui} /> : <VerifyNotice ui={ui} />}
+          {emailFirst ? null : needsTopic ? (
             <View style={[styles.card, styles.picker]}>
               <Text style={styles.pickerTitle}>{strings.topicsTitle}</Text>
               <Text style={styles.pickerHint}>{strings.topicsHint}</Text>
@@ -465,6 +527,7 @@ function Thread({
           keyExtractor={(row) => row.key}
           contentContainerStyle={styles.thread}
           keyboardShouldPersistTaps="handled"
+          ListFooterComponent={emailFirst ? <Capture ui={ui} inThread /> : <VerifyNotice ui={ui} inThread />}
           renderItem={({ item }) => (
             <ThreadRow
               ui={ui}
@@ -527,13 +590,13 @@ function Thread({
 
         {error ? <Text style={styles.err}>{error}</Text> : null}
 
-        <View style={[styles.cbar, showAttach && styles.cbarLead, focused && styles.cbarFocus, needsTopic && styles.cbarOff]}>
+        <View style={[styles.cbar, showAttach && styles.cbarLead, focused && styles.cbarFocus, blocked && styles.cbarOff]}>
           {showAttach ? (
             <IconButton
               ui={ui}
               label={strings.attach}
               onPress={attach}
-              disabled={uploadingName !== null || needsTopic}
+              disabled={uploadingName !== null || blocked}
               icon={<PaperclipIcon color={theme.fg3} />}
             />
           ) : null}
@@ -542,7 +605,7 @@ function Thread({
             value={draft}
             onContentSizeChange={(event) => setInputHeight(Math.min(120, Math.max(30, Math.ceil(event.nativeEvent.contentSize.height))))}
             {...(Platform.OS === 'web' ? ({ rows: 1 } as object) : {})}
-            editable={!needsTopic}
+            editable={!blocked}
             onFocus={() => setFocused(true)}
             onBlur={() => setFocused(false)}
             onChangeText={(text) => {
@@ -551,7 +614,7 @@ function Thread({
                 client.typing(conversationId);
               }
             }}
-            placeholder={needsTopic ? strings.placeholderTopic : strings.placeholder}
+            placeholder={emailFirst ? strings.placeholderEmail : needsTopic ? strings.placeholderTopic : strings.placeholder}
             placeholderTextColor={theme.fg4}
             accessibilityLabel={strings.placeholder}
             multiline
@@ -675,11 +738,14 @@ function Bubble({
   const { theme, strings, styles, bot: fallbackBot } = ui;
   const mine = message?.direction === 'inbound';
   const ai = reply !== undefined || message?.ai === true;
+  // A reply an API key wrote as one of the workspace's bots shows that bot, with the AI pill.
+  const asBot = message && !mine ? keyBot(message) : null;
   const author = message ? message.author.user?.name || message.author.bot?.name : reply?.bot?.name;
   const bot = message ? message.author.bot : reply?.bot;
   const avatar = message ? (message.author.user?.avatar_url ?? bot?.avatar_url) : bot?.avatar_url;
-  const botLook = bot?.look ?? fallbackBot?.look;
+  const botLook = asBot ? asBot.look : (bot?.look ?? fallbackBot?.look);
   const text = message ? (message.body_text ?? '') : (reply?.text ?? '');
+  const parts = useMemo(() => (mine ? null : linkParts(text)), [mine, text]);
   const local = message?.id.startsWith('local-') === true;
   const action = message?.ai_action;
   const tools = reply?.tools ?? [];
@@ -693,14 +759,14 @@ function Bubble({
     <View style={[styles.row, mine ? styles.rowMe : styles.rowThem, gap && styles.rowGap]}>
       {!mine && first && author ? (
         <View style={styles.who}>
-          {ai ? (
+          {ai || asBot ? (
             <BotFace size={18} look={botLook} avatarUrl={avatar} />
           ) : avatar ? (
             <Avatar ui={ui} size={18} name={author} url={avatar} tint={theme.bg2} />
           ) : null}
           <Text style={styles.whoName}>{author}</Text>
-          {ai ? (
-            <View style={styles.aiPill}>
+          {ai || asBot ? (
+            <View style={styles.aiPill} accessible accessibilityLabel={strings.aiAnswer}>
               <Text style={styles.aiPillText}>{strings.ai}</Text>
             </View>
           ) : null}
@@ -733,7 +799,23 @@ function Bubble({
             local && styles.sendingMsg,
           ]}
         >
-          {text ? <Text style={[styles.msgText, mine && { color: theme.accentFg }]}>{text}</Text> : <Dots color={theme.ai} />}
+          {text ? (
+            <Text style={[styles.msgText, mine && { color: theme.accentFg }]}>
+              {parts
+                ? parts.map((part, index) =>
+                    part.href ? (
+                      <Text key={index} accessibilityRole="link" style={styles.link} onPress={() => void Linking.openURL(part.href).catch(() => undefined)}>
+                        {part.text}
+                      </Text>
+                    ) : (
+                      part.text
+                    ),
+                  )
+                : text}
+            </Text>
+          ) : (
+            <Dots color={theme.ai} />
+          )}
         </View>
       ) : null}
 
@@ -818,6 +900,178 @@ function ActionCard({
           </Pressable>
         </View>
       ) : null}
+    </View>
+  );
+}
+
+/** The widget asks for an email before the first message: the visitor leaves one here. */
+function Capture({ ui, inThread }: { ui: Ui; inThread?: boolean }) {
+  const { theme, strings, styles } = ui;
+  const client = useOpenDesk();
+  const [name, setName] = useState('');
+  const [email, setEmail] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const emailRef = useRef<TextInput>(null);
+
+  const submit = async () => {
+    const address = email.trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(address)) {
+      setError(strings.invalidEmail);
+
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      await client.captureEmail(address, name.trim() || undefined);
+    } catch {
+      setError(strings.saveFailed);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <View style={[styles.capture, inThread && styles.noticeInThread]}>
+      <Text style={styles.captureHint}>{strings.captureHint}</Text>
+      <TextInput
+        style={styles.field}
+        value={name}
+        onChangeText={setName}
+        placeholder={strings.name}
+        placeholderTextColor={theme.fg4}
+        accessibilityLabel={strings.name}
+        autoComplete="name"
+        textContentType="name"
+        returnKeyType="next"
+        onSubmitEditing={() => emailRef.current?.focus()}
+        submitBehavior="submit"
+      />
+      <TextInput
+        ref={emailRef}
+        style={styles.field}
+        value={email}
+        onChangeText={setEmail}
+        placeholder={strings.emailPlaceholder}
+        placeholderTextColor={theme.fg4}
+        accessibilityLabel={strings.email}
+        keyboardType="email-address"
+        autoCapitalize="none"
+        autoCorrect={false}
+        autoComplete="email"
+        textContentType="emailAddress"
+        returnKeyType="send"
+        onSubmitEditing={() => void submit()}
+      />
+      {error ? <Text style={styles.err}>{error}</Text> : null}
+      <Pressable
+        accessibilityRole="button"
+        accessibilityState={{ busy, disabled: busy }}
+        disabled={busy}
+        onPress={() => void submit()}
+        style={({ pressed }) => [styles.btn, styles.btnSolid, styles.captureBtn, pressed && styles.pressed, busy && styles.disabled]}
+      >
+        <Text style={styles.btnSolidText}>{busy ? strings.saving : strings.continue}</Text>
+      </Pressable>
+    </View>
+  );
+}
+
+/**
+ * After the email form: a link went to the address the visitor gave, and the chat goes on while
+ * they haven't opened it. Resending waits for openDesk's `resend_at`. Once they confirm
+ * (`contact.verified`), the notice says so. On the home screen it shows only when their chat moved
+ * to the contact that has the address.
+ */
+function VerifyNotice({ ui, home, inThread }: { ui: Ui; home?: boolean; inThread?: boolean }) {
+  const { theme, strings, styles } = ui;
+  const client = useOpenDesk();
+  const verification = useOpenDeskState((state) => state.session?.verification);
+  const verify = useOpenDeskState((state) => state.verify);
+  const [now, setNow] = useState(Date.now);
+  const resendAt = verification?.resend_at ? Date.parse(verification.resend_at) : 0;
+
+  useEffect(() => {
+    const left = resendAt - Date.now();
+    if (left <= 0) {
+      return;
+    }
+    const timer = setTimeout(() => setNow(Date.now()), left + 50);
+
+    return () => clearTimeout(timer);
+  }, [resendAt]);
+
+  if (verify.closed || (home && verify.merged === null)) {
+    return null;
+  }
+
+  const box = [styles.verify, home ? styles.verifyHome : inThread ? styles.noticeInThread : null];
+  const close = (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={strings.dismiss}
+      onPress={() => client.closeVerifyNotice()}
+      hitSlop={8}
+      style={({ pressed }) => [styles.verifyX, pressed && { backgroundColor: theme.bg2 }]}
+    >
+      <CloseIcon color={theme.fg3} size={12} />
+    </Pressable>
+  );
+
+  if (verify.merged !== null || (verification?.status === 'verified' && verify.verifiedNow)) {
+    return (
+      <View style={[box, styles.verifyOk, verify.merged === null && styles.verifyCenter]} accessibilityLiveRegion="polite">
+        <View style={[styles.verifyIc, styles.verifyIcOk]}>
+          <CheckIcon color={theme.ok} size={13} />
+        </View>
+        <View style={styles.verifyText}>
+          <Text style={styles.verifyTitle}>{strings.verifiedNow}</Text>
+          {verify.merged !== null ? <Text style={styles.verifyBody}>{format(strings.verifiedMerged, { email: verify.merged })}</Text> : null}
+        </View>
+        {close}
+      </View>
+    );
+  }
+
+  if (verification?.status !== 'unverified' || (!verification.sent_at && !verify.note)) {
+    return null;
+  }
+
+  const sent = Boolean(verification.sent_at);
+  const wait = resendAt > Math.max(now, Date.now());
+  const note =
+    verify.note === 'resent'
+      ? strings.verifyResent
+      : verify.note === 'wait'
+        ? strings.verifyWait
+        : verify.note === 'failed'
+          ? strings.verifyFailed
+          : null;
+  const off = verify.busy || wait;
+
+  return (
+    <View style={box} accessibilityLiveRegion="polite">
+      <View style={styles.verifyIc}>
+        <MailIcon color={theme.fg2} size={14} />
+      </View>
+      <View style={styles.verifyText}>
+        <Text style={styles.verifyTitle}>{sent ? strings.verifyThanks : strings.verifyNotSent}</Text>
+        {sent ? <Text style={styles.verifyBody}>{format(strings.verifySent, { email: verification.email ?? '' })}</Text> : null}
+        <View style={styles.verifyRow}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityState={{ disabled: off, busy: verify.busy }}
+            disabled={off}
+            onPress={() => void client.requestVerification(sent)}
+            style={({ pressed }) => [styles.btn, styles.btnGhost, pressed && { backgroundColor: theme.bg2 }, off && styles.disabled]}
+          >
+            <Text style={styles.btnGhostText}>{sent ? strings.verifyResend : strings.verifySend}</Text>
+          </Pressable>
+          {note ? <Text style={[styles.verifyNote, verify.note === 'resent' && { color: theme.ok }]}>{note}</Text> : null}
+        </View>
+      </View>
+      {close}
     </View>
   );
 }
@@ -1044,6 +1298,19 @@ function buildRows(messages: Message[], aiReplies: AIReply[], typing: string | n
   return rows.reverse();
 }
 
+/**
+ * The bot a team reply was written as, when an API key speaks as one of the workspace's bots (an
+ * AI of the workspace's own), so it shows with the bot's name and face. Null otherwise.
+ */
+function keyBot(message: Message): BotRef | null {
+  const bot = message.author.bot;
+  if (message.author.type !== 'api' || message.ai || !bot?.name || !(bot.look || bot.avatar_url)) {
+    return null;
+  }
+
+  return bot;
+}
+
 function lastIndexWhere<T>(items: T[], predicate: (item: T) => boolean): number {
   for (let i = items.length - 1; i >= 0; i--) {
     if (predicate(items[i]!)) {
@@ -1206,6 +1473,7 @@ function createStyles(t: ChatTheme) {
     primaryText: { color: t.accentFg, fontSize: 13.5, fontWeight: '500' },
     linkRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingVertical: 12, paddingHorizontal: 14 },
     linkText: { fontSize: 13, fontWeight: '500', color: t.fg },
+    moreText: { fontSize: 13, fontWeight: '500', color: t.fg2 },
     away: { borderWidth: 1, borderColor: t.line, borderRadius: r.card, backgroundColor: t.bg3, padding: 12 },
     awayText: { fontSize: 12.5, lineHeight: 18, color: t.fg2 },
     foot: { height: 30, alignItems: 'center', justifyContent: 'center', borderTopWidth: 1, borderTopColor: t.line },
@@ -1246,6 +1514,7 @@ function createStyles(t: ChatTheme) {
     msgThem: { backgroundColor: t.bg2 },
     msgAi: { backgroundColor: t.bg3, borderWidth: 1, borderColor: t.line },
     msgText: { fontSize: 13.5, lineHeight: 19.5, color: t.fg },
+    link: { textDecorationLine: 'underline' },
     sendingMsg: { opacity: 0.7 },
     meta: { fontFamily: t.mono, fontSize: 10, color: t.fg4, marginTop: 3, marginHorizontal: 4 },
     tools: { gap: 4, marginBottom: 6 },
@@ -1348,6 +1617,65 @@ function createStyles(t: ChatTheme) {
     btnSolidText: { color: t.accentFg, fontSize: 12.5, fontWeight: '500' },
     btnGhost: { borderWidth: 1, borderColor: t.line2 },
     btnGhostText: { color: t.fg, fontSize: 12.5, fontWeight: '500' },
+
+    capture: {
+      margin: 14,
+      marginBottom: 4,
+      padding: 14,
+      gap: 8,
+      borderWidth: 1,
+      borderColor: t.line,
+      borderRadius: r.card,
+      backgroundColor: t.bg3,
+    },
+    captureHint: { fontSize: 13, lineHeight: 19, color: t.fg2 },
+    field: {
+      height: 36,
+      paddingHorizontal: 12,
+      borderWidth: 1,
+      borderColor: t.line,
+      borderRadius: r.ctl,
+      backgroundColor: t.bg,
+      fontSize: 13.5,
+      color: t.fg,
+      ...(Platform.OS === 'web' ? ({ outlineStyle: 'none' } as object) : {}),
+    },
+    captureBtn: { height: 36 },
+    noticeInThread: { marginHorizontal: 0, marginTop: 0, marginBottom: 12 },
+    verify: {
+      flexDirection: 'row',
+      alignItems: 'flex-start',
+      gap: 10,
+      margin: 14,
+      marginBottom: 4,
+      paddingVertical: 11,
+      paddingLeft: 12,
+      paddingRight: 6,
+      borderRadius: r.card,
+      borderWidth: 1,
+      borderColor: t.line,
+      backgroundColor: t.bg3,
+    },
+    verifyHome: { margin: 0, marginBottom: 0 },
+    verifyOk: { backgroundColor: t.okSoft, borderColor: 'transparent' },
+    verifyCenter: { alignItems: 'center' },
+    verifyIc: {
+      width: 26,
+      height: 26,
+      borderRadius: 13,
+      alignItems: 'center',
+      justifyContent: 'center',
+      backgroundColor: t.bg,
+      borderWidth: 1,
+      borderColor: t.line,
+    },
+    verifyIcOk: { borderColor: 'transparent' },
+    verifyText: { flex: 1, minWidth: 0, gap: 2 },
+    verifyTitle: { fontSize: 13, lineHeight: 18, fontWeight: '600', color: t.fg },
+    verifyBody: { fontSize: 12.5, lineHeight: 18, color: t.fg2 },
+    verifyRow: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 8, marginTop: 8 },
+    verifyNote: { flexShrink: 1, fontSize: 12, lineHeight: 17, color: t.fg3 },
+    verifyX: { width: 24, height: 24, marginTop: -3, borderRadius: Math.min(r.ctl, 12), alignItems: 'center', justifyContent: 'center' },
 
     composer: { paddingTop: 10, paddingHorizontal: 12, paddingBottom: 12, gap: 6, backgroundColor: t.bg },
     topicRow: { alignItems: 'center' },

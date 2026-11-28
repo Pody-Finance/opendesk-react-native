@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { OpenDesk } from '../client';
+import { needsEmail, OpenDesk } from '../client';
 import { OpenDeskError } from '../errors';
 import type { Socket } from 'phoenix';
 import { jwtClaim, phoenixSocketFactory, type RealtimeChannel, type RealtimeSocket, type SocketFactory } from '../realtime';
@@ -48,7 +48,12 @@ class FakeServer {
   ];
   messages: Message[] = [message({ id: 'm0', direction: 'inbound', author: { type: 'contact' }, created_at: '2026-10-23T09:00:00Z' })];
   failNextSend = false;
+  emailRequired = false;
   config: Record<string, unknown> = { workspace_name: 'Acme', brand_color: '#123456', greeting: 'Hi' };
+  /** Merged into every session response. */
+  session: Record<string, unknown> = {};
+  verification = { status: 'unverified', email: 'jamie@example.com', sent_at: null as string | null, resend_at: null as string | null };
+  verificationTooSoon = false;
 
   fetcher = vi.fn(async (url: string, init: RequestInit): Promise<Response> => {
     const path = url.slice(BASE.length);
@@ -71,7 +76,16 @@ class FakeServer {
         contact: { id: 'contact-1', name: body.name ?? '', email: body.email ?? null, avatar_url: null },
         ws_token: jwt({ wid: 'ws-1', typ: 'widget_ws', n: ++this.wsTokens }),
         gateway_url: 'wss://desk.test/socket/widget',
+        ...this.session,
       });
+    }
+    if (path === '/v1/widget/verification' && init.method === 'POST') {
+      if (this.verificationTooSoon) {
+        return problem(429, 'verification_too_soon', 'A verification email was sent a moment ago.');
+      }
+      this.verification = { ...this.verification, sent_at: '2026-11-27T10:00:00Z', resend_at: '2026-11-27T10:01:00Z' };
+
+      return json(this.verification);
     }
     if (visitor && this.revoked.has(visitor)) {
       return problem(401, 'invalid_visitor');
@@ -83,6 +97,10 @@ class FakeServer {
       return json({ data: this.conversations });
     }
     if (path === '/v1/widget/conversations' && init.method === 'POST') {
+      if (this.emailRequired) {
+        return problem(422, 'email_required', 'Leave an email address first.');
+      }
+
       return json(
         {
           conversation: { id: 'c2', subject: '', status: 'open', last_message_at: '2026-10-23T11:00:00Z', last_message_preview: body.body, ai_handoff: false },
@@ -106,7 +124,7 @@ class FakeServer {
     if (path === '/v1/widget/attachments' && init.method === 'POST') {
       return json({ id: 'att1', filename: 'receipt.png', content_type: 'image/png', size_bytes: 3, inline: false, url: 'https://desk.test/f/att1' }, 201);
     }
-    if (path.endsWith('/seen') || path.endsWith('/handoff')) {
+    if (path.endsWith('/seen') || path.endsWith('/handoff') || path.endsWith('/typing')) {
       return new Response(null, { status: 204 });
     }
 
@@ -568,14 +586,16 @@ describe('realtime', () => {
     }
   });
 
-  it('throttles visitor typing pushes', async () => {
+  it('sends visitor typing through the API, at most every 3s, and never on the socket', async () => {
     const client = makeClient();
     await client.boot();
 
     client.typing('c1');
     client.typing('c1');
+    await flush();
 
-    expect(channel().pushes).toEqual([{ event: 'typing', payload: { ticket_id: 'c1' } }]);
+    expect(server.calls.filter((c) => c.path === '/v1/widget/conversations/c1/typing' && c.method === 'POST')).toHaveLength(1);
+    expect(channel().pushes).toEqual([]);
   });
 
   it('refreshes the socket token after a drop and catches up on reconnect', async () => {
@@ -759,5 +779,191 @@ describe('phoenixSocketFactory', () => {
     expect(socket.authToken()).toBe('first');
     token = 'refreshed';
     expect(socket.authToken()).toBe('refreshed');
+  });
+});
+
+describe('reading', () => {
+  it('takes unread counts from openDesk, so they survive a relaunch', async () => {
+    server.conversations = [{ ...server.conversations[0]!, unread: 2 } as any];
+    const client = makeClient();
+    await client.boot();
+
+    expect(client.unreadCount).toBe(2);
+
+    await client.openConversation('c1');
+    expect(client.unreadCount).toBe(0);
+    expect(client.getState().conversations[0]!.unread).toBe(0);
+  });
+
+  it("doesn't read a reply while the app is in the background, and reads it on return", async () => {
+    const client = makeClient();
+    await client.boot();
+    await client.openConversation('c1');
+    const seen = () => server.calls.filter((c) => c.path === '/v1/widget/conversations/c1/seen').length;
+    const before = seen();
+
+    client.setAppActive(false);
+    channel().emit('event', { type: 'message.created', data: { ticket_id: 'c1', message: message({ id: 'm6' }) } });
+    await flush();
+    expect(seen()).toBe(before);
+    expect(client.unreadCount).toBe(0);
+
+    client.setAppActive(true);
+    await flush();
+    expect(seen()).toBe(before + 1);
+  });
+});
+
+describe('teaser', () => {
+  it("previews the session's latest unread reply until it is dismissed, for good", async () => {
+    const latest = message({ id: 'm-latest', body_text: 'Your refund is on its way.' });
+    server.session = { unread: 1, unread_latest: latest };
+    const storage = memoryStorage();
+    const client = makeClient(storage);
+    await client.boot();
+    expect(client.getState().teaser?.id).toBe('m-latest');
+
+    client.dismissTeaser();
+    expect(client.getState().teaser).toBeNull();
+    await flush();
+
+    const again = makeClient(storage);
+    await again.boot();
+    expect(again.getState().teaser).toBeNull();
+  });
+
+  it('previews a reply in a conversation that is not open, and clears it when that conversation opens', async () => {
+    const client = makeClient();
+    await client.boot();
+
+    channel().emit('event', { type: 'message.created', data: { ticket_id: 'c1', message: message({ id: 'm5' }) } });
+    expect(client.getState().teaser?.id).toBe('m5');
+
+    await client.openConversation('c1');
+    expect(client.getState().teaser).toBeNull();
+  });
+
+  it('drops the preview of a reply the team took back', async () => {
+    const client = makeClient();
+    await client.boot();
+    channel().emit('event', { type: 'message.created', data: { ticket_id: 'c1', message: message({ id: 'm5' }) } });
+
+    channel().emit('event', { type: 'message.withdrawn', data: { ticket_id: 'c1', message_id: 'm5' } });
+    expect(client.getState().teaser).toBeNull();
+  });
+
+  it('asks the chat screen to open a conversation', () => {
+    const client = makeClient();
+    client.showConversation('c1');
+    expect(client.getState().requestedConversationId).toBe('c1');
+  });
+});
+
+describe('email and verification', () => {
+  beforeEach(() => {
+    server.config.require_email = true;
+    server.session = { email_collected: false, verification: { status: 'none', email: null, sent_at: null, resend_at: null } };
+  });
+
+  it('asks for an email, saves it on the session and emails a link to confirm it', async () => {
+    const client = new OpenDesk({ baseUrl: BASE, widgetKey: KEY, fetcher: server.fetcher as any, socketFactory, locale: 'fr' });
+    await client.boot();
+    expect(needsEmail(client.getState())).toBe(true);
+
+    server.session = { email_collected: true, verification: server.verification };
+    await client.captureEmail('jamie@example.com', 'Jamie');
+    await flush();
+
+    const session = server.calls.filter((c) => c.path === '/v1/widget/session').slice(-1)[0]!;
+    expect(session.body).toMatchObject({ visitor_token: 'od_vis_1', email: 'jamie@example.com', name: 'Jamie' });
+    expect(needsEmail(client.getState())).toBe(false);
+    expect(server.calls.filter((c) => c.path === '/v1/widget/verification')[0]!.body).toEqual({ locale: 'fr' });
+    expect(client.getState().session?.verification).toMatchObject({ status: 'unverified', sent_at: '2026-11-27T10:00:00Z' });
+  });
+
+  it('counts an address another contact owns as given', async () => {
+    server.session = { email_collected: true };
+    const client = makeClient();
+    await client.boot();
+
+    expect(needsEmail(client.getState())).toBe(false);
+  });
+
+  it('shows the form again when openDesk refuses a conversation without an email', async () => {
+    server.config.require_email = true;
+    server.session = { email_collected: true };
+    server.emailRequired = true;
+    const client = makeClient();
+    await client.boot();
+
+    await expect(client.startConversation({ body: 'Hi' })).rejects.toMatchObject({ code: 'email_required' });
+    expect(needsEmail(client.getState())).toBe(true);
+  });
+
+  it('resends on request, and says to wait when it is too soon', async () => {
+    server.session = { email_collected: true, verification: { ...server.verification, sent_at: '2026-11-27T10:00:00Z' } };
+    const client = makeClient();
+    await client.boot();
+
+    await client.requestVerification(true);
+    expect(server.calls.filter((c) => c.path === '/v1/widget/verification')[0]!.body).toEqual({ resend: true });
+    expect(client.getState().verify.note).toBe('resent');
+
+    server.verificationTooSoon = true;
+    await client.requestVerification(true);
+    expect(client.getState().verify).toMatchObject({ note: 'wait', busy: false });
+  });
+
+  it('sends nothing for a verified visitor', async () => {
+    server.session = { email_collected: true, verification: { status: 'verified', email: null, sent_at: null, resend_at: null } };
+    const client = makeClient();
+    await client.boot();
+
+    await client.requestVerification(false);
+    expect(server.calls.some((c) => c.path === '/v1/widget/verification')).toBe(false);
+  });
+
+  it('shows the address confirmed when the visitor opens their link', async () => {
+    server.session = { email_collected: true, verification: { ...server.verification, sent_at: '2026-11-27T10:00:00Z' } };
+    const client = makeClient();
+    await client.boot();
+
+    channel().emit('event', {
+      type: 'contact.verified',
+      data: { contact_id: 'someone-else', verification: { status: 'verified' }, merged: false },
+    });
+    expect(client.getState().verify.verifiedNow).toBe(false);
+
+    channel().emit('event', {
+      type: 'contact.verified',
+      data: { contact_id: 'contact-1', verification: { status: 'verified', via: 'email' }, merged: false },
+    });
+    expect(client.getState().session?.verification?.status).toBe('verified');
+    expect(client.getState().verify.verifiedNow).toBe(true);
+  });
+
+  it('starts over as a new visitor when the chat merged into the contact that has the address', async () => {
+    server.session = { email_collected: true, verification: { ...server.verification, sent_at: '2026-11-27T10:00:00Z' } };
+    const storage = memoryStorage();
+    const client = makeClient(storage);
+    await client.boot();
+    await client.openConversation('c1');
+
+    channel().emit('event', {
+      type: 'contact.verified',
+      data: { contact_id: 'contact-1', verification: { status: 'verified', via: 'email' }, merged: true },
+    });
+    await flush();
+    await flush();
+
+    const state = client.getState();
+    expect(state.verify.merged).toBe('jamie@example.com');
+    expect(state.messages).toEqual({});
+    expect(state.activeConversationId).toBeNull();
+    expect(state.session?.visitor_token).toBe('od_vis_2');
+    expect(await storage.getItem(`opendesk.visitor.${KEY}`)).toBe('od_vis_2');
+    const last = server.calls.filter((c) => c.path === '/v1/widget/session').slice(-1)[0]!;
+    expect(last.body.visitor_token).toBeUndefined();
+    expect(last.body.email).toBeUndefined();
   });
 });

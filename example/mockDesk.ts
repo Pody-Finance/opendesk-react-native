@@ -1,6 +1,6 @@
 import type { Fetcher } from '../src/api';
 import type { RealtimeChannel, RealtimeSocket, SocketFactory } from '../src/realtime';
-import type { Attachment, Conversation, Message } from '../src/types';
+import type { Attachment, BotRef, Conversation, Message, Verification } from '../src/types';
 
 /**
  * An in-memory openDesk for the preview: answers the widget REST calls and plays an agent
@@ -14,6 +14,33 @@ export function createMockDesk() {
   const now = () => new Date().toISOString();
   const agent = { id: 'u1', name: 'Sam Lee', email: 'sam@example.com', avatar_url: null };
   const bot = { id: 'b1', name: 'Acme Bot', avatar_url: '' };
+  /** A bot an API key speaks as: the workspace's own AI, with a face of its own. */
+  const keyBot: BotRef = {
+    id: 'b2',
+    name: 'Orders Assistant',
+    avatar_url: '',
+    look: { kind: 'built', shape: 'squircle', fill: { type: 'gradient', color: '#a7f3d0', to: '#047857' }, eyes: 'dots', mouth: 'smile' },
+  };
+  // The visitor: the address the email form took, and whether they opened the link sent to it.
+  let contactId = 'contact-1';
+  let email: string | null = null;
+  let verified = false;
+  let linkSentAt: number | null = null;
+  const verification = (): Verification => {
+    if (verified) {
+      return { status: 'verified', email: null, sent_at: null, resend_at: null };
+    }
+    if (!email) {
+      return { status: 'none', email: null, sent_at: null, resend_at: null };
+    }
+
+    return {
+      status: 'unverified',
+      email,
+      sent_at: linkSentAt ? new Date(linkSentAt).toISOString() : null,
+      resend_at: linkSentAt ? new Date(linkSentAt + 30_000).toISOString() : null,
+    };
+  };
   const uploads = new Map<string, Attachment>();
   const attached = (list: string[] | undefined) => (list ?? []).flatMap((id) => uploads.get(id) ?? []);
 
@@ -25,6 +52,26 @@ export function createMockDesk() {
       last_message_at: minutesAgo(42),
       last_message_preview: 'Got it now, thanks!',
       ai_handoff: true,
+      unread: 0,
+    },
+    // Finished over 30 days ago: off the home screen, under "See older conversations".
+    {
+      id: 'c-old-1',
+      subject: 'Billing address change',
+      status: 'closed',
+      last_message_at: minutesAgo(60 * 24 * 41),
+      last_message_preview: 'Updated, thank you.',
+      ai_handoff: false,
+      unread: 0,
+    },
+    {
+      id: 'c-old-2',
+      subject: 'Password reset',
+      status: 'solved',
+      last_message_at: minutesAgo(60 * 24 * 75),
+      last_message_preview: 'That worked.',
+      ai_handoff: false,
+      unread: 0,
     },
   ];
   const messages: Record<string, Message[]> = {
@@ -72,6 +119,9 @@ export function createMockDesk() {
     if (conversation && type === 'message.created') {
       conversation.last_message_at = message.created_at;
       conversation.last_message_preview = message.body_text.slice(0, 140);
+      if (message.direction === 'outbound') {
+        conversation.unread = (conversation.unread ?? 0) + 1;
+      }
     }
     push('event', { id: `e${++seq}`, seq, type, occurred_at: now(), data: { ticket_id: message.ticket_id, message } });
   }
@@ -146,6 +196,8 @@ export function createMockDesk() {
         attachments: true,
         attachment_extensions: ['.png', '.jpg', '.jpeg', '.pdf'],
         ai_answers: true,
+        require_email: true,
+        sound: false,
         bot: { id: bot.id, name: bot.name, role: '', avatar_url: '', greeting: '' },
         team: [{ name: 'Sam Lee', avatar_url: null }],
         topics: [],
@@ -157,17 +209,44 @@ export function createMockDesk() {
         return new Response(null, { status: 204 });
       }
 
+      if (body.email && body.email !== email) {
+        email = body.email;
+        verified = Boolean(body.user_hash);
+        linkSentAt = null;
+      }
+      const unread = conversations.filter((c) => c.unread).map((c) => messages[c.id]?.slice(-1)[0] ?? null);
+
       return json({
-        visitor_token: 'od_vis_preview',
-        contact: { id: 'contact-1', name: body.name ?? 'Jamie Rivera', email: body.email ?? null, avatar_url: null },
+        visitor_token: `od_vis_${contactId}`,
+        contact: { id: contactId, name: body.name ?? '', email, avatar_url: null },
+        email_collected: email !== null,
         ws_token: `x.${btoa(JSON.stringify({ wid: 'ws-preview' }))}.y`,
         gateway_url: 'wss://preview.invalid/socket/widget',
+        unread: conversations.reduce((total, c) => total + (c.unread ?? 0), 0),
+        unread_latest: unread.find((m) => m?.direction === 'outbound') ?? null,
+        verification: verification(),
       });
+    }
+    // One link while one still works; another 30 seconds after the last (a minute on openDesk).
+    if (path === '/v1/widget/verification' && method === 'POST') {
+      const current = verification();
+      if (current.status !== 'unverified' || (current.sent_at && body.resend !== true)) {
+        return json(current);
+      }
+      if (linkSentAt && Date.now() < linkSentAt + 30_000) {
+        return json({ status: 429, title: 'Too Many Requests', code: 'verification_too_soon', detail: 'A verification email was sent a moment ago.' }, 429);
+      }
+      linkSentAt = Date.now();
+
+      return json(verification());
     }
     if (path === '/v1/widget/conversations' && method === 'GET') {
       return json({ data: conversations });
     }
     if (path === '/v1/widget/conversations' && method === 'POST') {
+      if (!email) {
+        return json({ status: 422, title: 'Unprocessable', code: 'email_required', detail: 'Leave an email address first.' }, 422);
+      }
       const id = `c${conversations.length + 1}`;
       const first = { ...msg(id, 'inbound', body.body ?? ''), attachments: attached(body.attachment_ids) };
       const conversation: Conversation = {
@@ -177,6 +256,7 @@ export function createMockDesk() {
         last_message_at: first.created_at,
         last_message_preview: first.body_text,
         ai_handoff: false,
+        unread: 0,
       };
       conversations.unshift(conversation);
       messages[id] = [first];
@@ -188,7 +268,7 @@ export function createMockDesk() {
       return json({ conversation, message: first }, 201);
     }
 
-    const thread = path.match(/^\/v1\/widget\/conversations\/([^/]+)\/(messages|seen|handoff|actions\/[^/]+)$/);
+    const thread = path.match(/^\/v1\/widget\/conversations\/([^/]+)\/(messages|seen|typing|handoff|actions\/[^/]+)$/);
     if (thread) {
       const [, id, action] = thread as unknown as [string, string, string];
       if (action === 'messages' && method === 'GET') {
@@ -200,6 +280,12 @@ export function createMockDesk() {
         void agentReply(id, 'Thanks, give me a moment to check that for you.');
 
         return json(sent, 201);
+      }
+      if (action === 'seen') {
+        const conversation = conversations.find((c) => c.id === id);
+        if (conversation) {
+          conversation.unread = 0;
+        }
       }
       if (action === 'handoff') {
         const conversation = conversations.find((c) => c.id === id);
@@ -228,7 +314,47 @@ export function createMockDesk() {
     fetcher,
     socketFactory,
     simulateAgentReply: () =>
-      deliver(msg(latestConversation(), 'outbound', 'Quick follow-up: your order has shipped and should arrive on Friday.', now(), { user: agent })),
+      deliver(
+        msg(
+          latestConversation(),
+          'outbound',
+          'Quick follow-up: your order has shipped and should arrive on Friday. Track it at https://example.com/orders/1042/tracking?carrier=ups&ref=chat or write to orders@example.com.',
+          now(),
+          { user: agent },
+        ),
+      ),
+    simulateKeyBotReply: () =>
+      deliver(
+        msg(latestConversation(), 'outbound', 'Order #1042 left our warehouse this morning. You can change the delivery day at www.example.com/delivery.', now(), {
+          type: 'api',
+          bot: keyBot,
+        }),
+      ),
+    /** The visitor opens the link emailed to them; `merged`, the address was another contact's. */
+    simulateVerify: (merged = false) => {
+      if (!email || verified) {
+        return false;
+      }
+      const event = {
+        id: `e${++seq}`,
+        seq,
+        type: 'contact.verified',
+        occurred_at: now(),
+        data: { contact_id: contactId, verification: { status: 'verified', via: 'email', verified_at: now() }, merged },
+      };
+      if (merged) {
+        // The chat moved to the contact that has the address; this device starts over as a new visitor.
+        contactId = `contact-${Number(contactId.split('-')[1]) + 1}`;
+        email = null;
+        linkSentAt = null;
+        conversations.splice(0, conversations.length);
+      } else {
+        verified = true;
+      }
+      push('event', event);
+
+      return true;
+    },
     simulateAction: () =>
       deliver(
         msg(latestConversation(), 'outbound', 'I can resend the confirmation email to jamie@example.com.', now(), {

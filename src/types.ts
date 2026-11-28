@@ -15,6 +15,8 @@ export interface WidgetConfig {
   brand_color: string;
   brand: { name: string; color: string };
   theme: 'auto' | 'light' | 'dark';
+  /** The side of the screen the web widget's launcher sits on. */
+  position?: 'right' | 'left';
   radius: 'square' | 'soft' | 'round';
   locale: string;
   language: string;
@@ -72,6 +74,27 @@ export interface WidgetSession {
   contact: ContactRef;
   ws_token: string;
   gateway_url: string;
+  /** The visitor has given an address, even one another contact owns. Older servers omit it. */
+  email_collected?: boolean;
+  /** The team's replies not read yet in this widget's chats, and the newest of them. */
+  unread?: number;
+  unread_latest?: Message | null;
+  /** Whether the visitor proved their address. Older servers omit it. */
+  verification?: Verification;
+}
+
+/**
+ * The visitor's verification: a link emailed to the address they gave confirms it, or a valid
+ * `user_hash` vouches for them. The chat works the same either way.
+ */
+export interface Verification {
+  status: 'verified' | 'unverified' | 'none';
+  /** While unverified: the address the link goes to. */
+  email: string | null;
+  /** While unverified: when the newest link that still works was sent. */
+  sent_at: string | null;
+  /** While unverified: the earliest time another link can be sent. */
+  resend_at: string | null;
 }
 
 /**
@@ -83,7 +106,15 @@ export interface Identity {
   user_hash?: string;
   email?: string;
   name?: string;
+  /** https only; used as the contact's picture on a verified session. */
   avatar_url?: string;
+  /**
+   * The user's account in your product: `id` is your own id for it, which links the contact to the
+   * workspace's company with that external id. Needs a valid `user_hash`.
+   */
+  company?: { id: string };
+  /** Contact custom fields by key. Only keys that start with `widget_` are set. Needs a valid `user_hash`. */
+  fields?: Record<string, string | number | boolean | null>;
 }
 
 export interface Conversation {
@@ -93,6 +124,8 @@ export interface Conversation {
   last_message_at: string;
   last_message_preview: string;
   ai_handoff: boolean;
+  /** The team's replies the visitor has not read yet. Older servers omit it. */
+  unread?: number;
 }
 
 export interface Attachment {

@@ -7,6 +7,7 @@ import type {
   SendMessageInput,
   StartConversationInput,
   UploadFile,
+  Verification,
   WidgetConfig,
   WidgetSession,
 } from './types';
@@ -60,6 +61,15 @@ export class OpenDeskApi {
     }
   }
 
+  /**
+   * Emails the visitor a link to verify the address they gave, in `locale` (BCP 47). Nothing is
+   * sent while a link still works, unless `resend`; too soon after the last one is a 429
+   * `verification_too_soon`.
+   */
+  verification(resend: boolean, locale?: string): Promise<Verification> {
+    return this.request('POST', '/v1/widget/verification', { ...(resend ? { resend: true } : {}), ...(locale ? { locale } : {}) });
+  }
+
   async conversations(): Promise<Conversation[]> {
     const response = await this.request<{ data: Conversation[] | null }>('GET', '/v1/widget/conversations');
 
@@ -83,8 +93,14 @@ export class OpenDeskApi {
     return this.request('POST', `/v1/widget/conversations/${encodeURIComponent(conversationId)}/messages`, input);
   }
 
+  /** The visitor has the conversation on screen: its replies are read, and not emailed too. */
   async markSeen(conversationId: string): Promise<void> {
     await this.request('POST', `/v1/widget/conversations/${encodeURIComponent(conversationId)}/seen`, {});
+  }
+
+  /** The visitor is writing: agents on the conversation see them typing. */
+  async typing(conversationId: string): Promise<void> {
+    await this.request('POST', `/v1/widget/conversations/${encodeURIComponent(conversationId)}/typing`, {});
   }
 
   /** Asks for a person after an AI answer. */

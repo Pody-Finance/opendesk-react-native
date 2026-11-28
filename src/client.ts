@@ -13,6 +13,7 @@ import type {
   SendMessageInput,
   StartConversationInput,
   UploadFile,
+  Verification,
   WidgetConfig,
   WidgetSession,
 } from './types';
@@ -32,6 +33,12 @@ export interface OpenDeskOptions {
    * has sound on. `expoAudioSound(ExpoAudio)` plays the web widget's chime.
    */
   sound?: () => void;
+  /**
+   * The language your chat is shown in (BCP 47, e.g. `fr`). The email that verifies a visitor's
+   * address is written in it. Leave it out and openDesk uses the brand's language, else the
+   * workspace's, else English.
+   */
+  locale?: string;
 }
 
 /** An AI answer being streamed before it lands as a message. */
@@ -48,6 +55,23 @@ export interface AIReply {
   updatedAt: number;
 }
 
+/** The verification notice after the email form, as the web widget shows it. */
+export interface VerifyState {
+  /** A request for a link is on its way. */
+  busy: boolean;
+  /** The last request's outcome: another link went out, too soon for another, or it could not be sent. */
+  note: 'resent' | 'wait' | 'failed' | null;
+  /** The visitor confirmed their address while the app was running. */
+  verifiedNow: boolean;
+  /** The visitor closed the notice; it stays closed until the next launch. */
+  closed: boolean;
+  /**
+   * The address the visitor confirmed, when it was another contact's: their chat moved to that
+   * contact, and this device started over as a new visitor.
+   */
+  merged: string | null;
+}
+
 export interface OpenDeskState {
   status: 'idle' | 'booting' | 'ready' | 'error';
   error: string | null;
@@ -59,9 +83,14 @@ export interface OpenDeskState {
   /** Conversation id → name of the agent currently typing. */
   typing: Record<string, string>;
   aiReplies: Record<string, AIReply>;
-  /** Conversation id → agent replies received while that conversation was not open. */
+  /** Conversation id → the team's replies the visitor hasn't read there. */
   unread: Record<string, number>;
   activeConversationId: string | null;
+  /** The team's latest unread reply, previewed by the launcher until it's read or dismissed. */
+  teaser: Message | null;
+  verify: VerifyState;
+  /** A conversation `showConversation` asked the chat screen to open. */
+  requestedConversationId: string | null;
 }
 
 export interface IncomingMessage {
@@ -72,6 +101,8 @@ export interface IncomingMessage {
 
 const TYPING_TTL_MS = 6000;
 const AI_REPLY_TTL_MS = 60000;
+
+const initialVerify: VerifyState = { busy: false, note: null, verifiedNow: false, closed: false, merged: null };
 
 const initialState: OpenDeskState = {
   status: 'idle',
@@ -85,7 +116,20 @@ const initialState: OpenDeskState = {
   aiReplies: {},
   unread: {},
   activeConversationId: null,
+  teaser: null,
+  verify: initialVerify,
+  requestedConversationId: null,
 };
+
+/**
+ * The widget asks for an email before the first message, and the visitor hasn't given one. An
+ * address another contact owns still counts as given.
+ */
+export function needsEmail(state: Pick<OpenDeskState, 'config' | 'session'>): boolean {
+  const { config, session } = state;
+
+  return config?.require_email === true && session !== null && !(session.email_collected ?? Boolean(session.contact.email));
+}
 
 let localIds = 0;
 
@@ -101,6 +145,12 @@ export class OpenDesk {
   private bootPromise: Promise<void> | null = null;
   private readonly storage: TokenStorage;
   private readonly storageKey: string;
+  private readonly teaserKey: string;
+  private readonly locale: string | undefined;
+  /** The id of the reply preview the visitor closed: it doesn't come back. */
+  private dismissedTeaser: string | null = null;
+  /** The app is in the foreground, so an open conversation is in front of the visitor. */
+  private appActive = true;
   private readonly socketFactory: SocketFactory;
   private readonly sound: (() => void) | null;
   private readonly subscribers = new Set<() => void>();
@@ -113,6 +163,8 @@ export class OpenDesk {
     this.api = new OpenDeskApi(options);
     this.storage = options.storage ?? memoryStorage();
     this.storageKey = `opendesk.visitor.${options.widgetKey}`;
+    this.teaserKey = `opendesk.teaser.${options.widgetKey}`;
+    this.locale = options.locale;
     this.socketFactory = options.socketFactory ?? phoenixSocketFactory;
     this.sound = options.sound ?? null;
   }
@@ -170,6 +222,92 @@ export class OpenDesk {
     }
   }
 
+  /**
+   * Saves the address (and name) the visitor typed in the email form, then emails them a link to
+   * confirm it. The chat goes on without waiting for them to open it.
+   */
+  async captureEmail(email: string, name?: string): Promise<void> {
+    await this.boot();
+    const before = this.identity;
+    this.identity = { ...this.identity, email, ...(name ? { name } : {}) };
+    let session: WidgetSession;
+    try {
+      session = await this.authorized(() => this.api.session(this.identity));
+    } catch (error) {
+      this.identity = before;
+      throw error;
+    }
+    await this.storage.setItem(this.storageKey, session.visitor_token).catch(() => undefined);
+    if (session.contact.id !== this.state.session?.contact.id) {
+      await this.startSession();
+    } else {
+      this.set({ session });
+    }
+    void this.requestVerification(false);
+  }
+
+  /**
+   * Emails the visitor a link to confirm their address. openDesk sends one while none still
+   * works, so asking twice never sends a duplicate; `resend` asks for another, within its limits.
+   */
+  async requestVerification(resend = false): Promise<void> {
+    const { session, verify } = this.state;
+    if (verify.busy || session?.verification?.status !== 'unverified') {
+      return;
+    }
+    this.set((state) => ({ verify: { ...state.verify, busy: true, note: null } }));
+    try {
+      const verification = await this.authorized(() => this.api.verification(resend, this.locale));
+      this.set((state) => ({
+        session: state.session ? { ...state.session, verification } : state.session,
+        verify: { ...state.verify, busy: false, note: resend && verification.status === 'unverified' ? 'resent' : null },
+      }));
+    } catch (error) {
+      const wait = error instanceof OpenDeskError && error.status === 429;
+      this.set((state) => ({ verify: { ...state.verify, busy: false, note: wait ? 'wait' : 'failed' } }));
+    }
+  }
+
+  /** Hides the verification notice until the next launch. */
+  closeVerifyNotice(): void {
+    this.set((state) => ({ verify: { ...state.verify, closed: true } }));
+  }
+
+  /** Hides the reply preview by the launcher; that reply isn't previewed again. */
+  dismissTeaser(): void {
+    const teaser = this.state.teaser;
+    if (!teaser) {
+      return;
+    }
+    this.dismissedTeaser = teaser.id;
+    this.storage.setItem(this.teaserKey, teaser.id).catch(() => undefined);
+    this.set({ teaser: null });
+  }
+
+  /**
+   * Asks the chat screen to open a conversation: the mounted `OpenDeskChat` switches to it, or the
+   * next one to mount opens on it. For a notification tap or the launcher's reply preview.
+   */
+  showConversation(conversationId: string | null): void {
+    this.set({ requestedConversationId: conversationId });
+  }
+
+  /**
+   * Tells the client whether the app is in the foreground. `OpenDeskProvider` wires this to
+   * `AppState`. A conversation counts as read only while it's open with the app in front, so the
+   * team's replies aren't emailed or left unread while the visitor is looking at them.
+   */
+  setAppActive(active: boolean): void {
+    if (active === this.appActive) {
+      return;
+    }
+    this.appActive = active;
+    const conversationId = this.state.activeConversationId;
+    if (active && conversationId) {
+      this.markSeen(conversationId);
+    }
+  }
+
   /** Ends the session and forgets the visitor. Call it when the user signs out. */
   async shutdown(): Promise<void> {
     this.realtime?.stop();
@@ -187,14 +325,15 @@ export class OpenDesk {
     return this.authorized(() => this.fetchConversations());
   }
 
-  /** Marks a conversation as on screen: loads its messages and clears its unread count. */
+  /** Marks a conversation as on screen: loads its messages and reads it. */
   async openConversation(conversationId: string): Promise<Message[]> {
     this.set((state) => ({
       activeConversationId: conversationId,
       unread: withoutKey(state.unread, conversationId),
+      teaser: state.teaser?.ticket_id === conversationId ? null : state.teaser,
     }));
     const messages = await this.refreshMessages(conversationId);
-    this.api.markSeen(conversationId).catch(() => undefined);
+    this.markSeen(conversationId);
 
     return messages;
   }
@@ -212,7 +351,17 @@ export class OpenDesk {
   }
 
   async startConversation(input: StartConversationInput): Promise<Conversation> {
-    const { conversation, message } = await this.authorized(() => this.api.startConversation(input));
+    let started: { conversation: Conversation; message: Message };
+    try {
+      started = await this.authorized(() => this.api.startConversation(input));
+    } catch (error) {
+      // The widget now asks for an email: show the form instead of failing again.
+      if (error instanceof OpenDeskError && error.code === 'email_required') {
+        this.set((state) => ({ session: state.session ? { ...state.session, email_collected: false } : state.session }));
+      }
+      throw error;
+    }
+    const { conversation, message } = started;
     this.set((state) => ({
       conversations: [conversation, ...state.conversations.filter((c) => c.id !== conversation.id)],
       activeConversationId: conversation.id,
@@ -289,6 +438,7 @@ export class OpenDesk {
     if (!this.api.visitorToken) {
       this.api.visitorToken = await this.storage.getItem(this.storageKey).catch(() => null);
     }
+    this.dismissedTeaser = await this.storage.getItem(this.teaserKey).catch(() => null);
     const config = await this.api.config();
     this.set({ config });
     await this.startSession();
@@ -297,7 +447,14 @@ export class OpenDesk {
 
   private async startSession(): Promise<void> {
     const session = await this.openSession();
-    this.set({ session, error: null });
+    // Replies that came while the visitor was away: counted on the launcher, the newest previewed.
+    const latest = session.unread_latest ?? null;
+    this.set((state) => ({
+      session,
+      error: null,
+      teaser:
+        latest && latest.id !== this.dismissedTeaser && latest.ticket_id !== state.activeConversationId ? latest : state.teaser,
+    }));
 
     this.realtime?.stop();
     this.realtime = new OpenDeskRealtime(
@@ -312,6 +469,7 @@ export class OpenDesk {
         onTyping: (event) => this.onAgentTyping(event.ticket_id, event.user?.name || 'Support'),
         onStatus: (connected) => this.set({ connected }),
         onReconnect: () => void this.catchUp(),
+        sendTyping: (conversationId) => this.api.typing(conversationId),
       },
     );
     this.realtime.start();
@@ -319,12 +477,45 @@ export class OpenDesk {
     await this.fetchConversations();
   }
 
+  /** Loads the list; openDesk's unread counts replace the ones kept here, except for the open conversation. */
   private async fetchConversations(): Promise<Conversation[]> {
     const conversations = await this.api.conversations();
     conversations.sort((a, b) => Date.parse(b.last_message_at) - Date.parse(a.last_message_at));
-    this.set({ conversations });
+    this.set((state) => {
+      const unread = { ...state.unread };
+      for (const conversation of conversations) {
+        if (conversation.id === state.activeConversationId || conversation.unread === 0) {
+          delete unread[conversation.id];
+        } else if (typeof conversation.unread === 'number') {
+          unread[conversation.id] = conversation.unread;
+        }
+      }
+      const teaser = state.teaser;
+      const teaserRead = teaser !== null && conversations.some((c) => c.id === teaser.ticket_id && c.unread === 0);
+
+      return { conversations, unread, teaser: teaserRead ? null : teaser };
+    });
 
     return conversations;
+  }
+
+  /**
+   * Reads a conversation the visitor has in front of them: open, with the app in the foreground.
+   * openDesk then neither emails its replies nor counts them unread. Loading messages alone never
+   * reads it.
+   */
+  private markSeen(conversationId: string): void {
+    if (this.state.activeConversationId !== conversationId || !this.appActive) {
+      return;
+    }
+    this.set((state) => ({
+      unread: withoutKey(state.unread, conversationId),
+      conversations: state.conversations.some((c) => c.id === conversationId && c.unread)
+        ? state.conversations.map((c) => (c.id === conversationId ? { ...c, unread: 0 } : c))
+        : state.conversations,
+      teaser: state.teaser?.ticket_id === conversationId ? null : state.teaser,
+    }));
+    this.api.markSeen(conversationId).catch(() => undefined);
   }
 
   /** Resumes the stored session; a revoked or expired token falls back to a new one. */
@@ -371,6 +562,13 @@ export class OpenDesk {
   private onRealtimeEvent(event: RealtimeEvent): void {
     const conversationId = event.data.ticket_id ?? event.data.message?.ticket_id;
 
+    if (event.type === 'contact.verified') {
+      void this.onVerified(event.data);
+
+      return;
+    }
+
+    // A reply the team took back (deleted, or turned into a note) leaves the conversation.
     if (event.type === 'message.withdrawn') {
       const messageId = event.data.message_id;
       if (conversationId && messageId) {
@@ -379,6 +577,7 @@ export class OpenDesk {
             ...state.messages,
             [conversationId]: (state.messages[conversationId] ?? []).filter((m) => m.id !== messageId),
           },
+          teaser: state.teaser?.id === messageId ? null : state.teaser,
         }));
       }
 
@@ -411,16 +610,20 @@ export class OpenDesk {
 
     this.clearTyping(conversationId);
     if (this.state.activeConversationId === conversationId) {
-      this.api.markSeen(conversationId).catch(() => undefined);
+      // Read on screen; with the app in the background it's read when the visitor comes back.
+      this.markSeen(conversationId);
+      if (!this.appActive) {
+        this.playSound();
+      }
     } else {
       this.set((state) => ({
         unread: { ...state.unread, [conversationId]: (state.unread[conversationId] ?? 0) + 1 },
+        teaser: message.id === this.dismissedTeaser ? state.teaser : message,
       }));
       this.playSound();
     }
 
-    const from =
-      message.author.user?.name || message.author.bot?.name || this.state.config?.workspace_name || 'Support';
+    const from = senderName(message, this.state.config);
     this.messageListeners.forEach((listener) => {
       try {
         listener({ conversationId, message, from });
@@ -521,6 +724,45 @@ export class OpenDesk {
           return {};
       }
     });
+  }
+
+  /**
+   * `contact.verified`: the visitor opened their link, on this device or another. With `merged`,
+   * the address was another contact's, so the visitor's contact merged into that one and their
+   * session ended: this device never reads that contact's conversations, since typing an address
+   * proves nothing about who typed it. The chat starts over as a new visitor and says where the
+   * conversation went.
+   */
+  private async onVerified(data: RealtimeEvent['data']): Promise<void> {
+    const session = this.state.session;
+    const status = (data.verification as { status?: unknown } | undefined)?.status;
+    if (!session || data.contact_id !== session.contact.id || status !== 'verified') {
+      return;
+    }
+
+    if (data.merged === true) {
+      const email = session.verification?.email ?? session.contact.email ?? '';
+      const { email: _email, name: _name, ...rest } = this.identity;
+      this.identity = rest;
+      this.resetConversations();
+      await this.forgetToken();
+      this.set({ verify: { ...initialVerify, merged: email } });
+      try {
+        await this.startSession();
+      } catch (error) {
+        this.set({ error: errorMessage(error) });
+      }
+
+      return;
+    }
+
+    const was = session.verification?.status;
+    this.set((state) => ({
+      session: state.session
+        ? { ...state.session, verification: { status: 'verified', email: null, sent_at: null, resend_at: null } satisfies Verification }
+        : state.session,
+      verify: { ...state.verify, busy: false, note: null, verifiedNow: was === 'unverified' || state.verify.verifiedNow },
+    }));
   }
 
   private onAgentTyping(conversationId: string, name: string): void {
@@ -632,6 +874,8 @@ export class OpenDesk {
       aiReplies: {},
       unread: {},
       activeConversationId: null,
+      teaser: null,
+      verify: initialVerify,
     });
   }
 
@@ -662,6 +906,19 @@ function withoutKey<T>(record: Record<string, T>, key: string): Record<string, T
   delete copy[key];
 
   return copy;
+}
+
+/** Who a reply is from, as the visitor sees it. */
+export function senderName(message: Message, config: WidgetConfig | null): string {
+  const { user, bot } = message.author;
+  if (user?.name) {
+    return user.name;
+  }
+  if (message.ai) {
+    return bot?.name || config?.bot?.name || 'AI';
+  }
+
+  return bot?.name || config?.workspace_name || 'Support';
 }
 
 function pruneReplies(replies: Record<string, AIReply>, now: number): Record<string, AIReply> {
