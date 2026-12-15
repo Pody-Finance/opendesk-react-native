@@ -22,8 +22,11 @@ import type { AIReply } from '../client';
 import { useConversation, useConversations, useOpenDesk, useOpenDeskState } from '../react';
 import type { Attachment, Conversation, Message, UploadFile, WidgetConfig } from '../types';
 import { BotFace } from './BotFace';
-import { ArrowIcon, ChevronIcon, CloseIcon, PaperclipIcon, PersonIcon, SparkIcon } from './icons';
+import { HOME_CONVERSATION_LIMIT, searchConversations } from './conversations';
+import { ArrowIcon, ChevronIcon, CloseIcon, PaperclipIcon, PersonIcon, SearchIcon, SparkIcon } from './icons';
 import { useKeyboardInset } from './keyboard';
+import { extractSources, hostOf, parseHtml, parseMarkdown, type Block, type Source } from './rich';
+import { RichText } from './RichText';
 import { defaultStrings, format, type ChatStrings } from './strings';
 import { makeTheme, type ChatTheme } from './theme';
 
@@ -70,6 +73,8 @@ export function OpenDeskChat({
 }: OpenDeskChatProps) {
   const [conversationId, setConversationId] = useState<string | null>(initialConversationId ?? null);
   const [composing, setComposing] = useState(false);
+  /** The full conversation list; threads opened from it go back to it. */
+  const [listOpen, setListOpen] = useState(false);
   const config = useOpenDeskState((state) => state.config);
   const systemScheme = useColorScheme();
   const setting = themeSetting ?? config?.theme ?? 'auto';
@@ -100,8 +105,22 @@ export function OpenDeskChat({
             setConversationId(id);
           }}
         />
+      ) : listOpen ? (
+        <AllConversations
+          ui={ui}
+          onBack={() => setListOpen(false)}
+          onClose={onClose}
+          onOpen={setConversationId}
+          onNew={() => setComposing(true)}
+        />
       ) : (
-        <Home ui={ui} onClose={onClose} onOpen={setConversationId} onNew={() => setComposing(true)} />
+        <Home
+          ui={ui}
+          onClose={onClose}
+          onOpen={setConversationId}
+          onNew={() => setComposing(true)}
+          onViewAll={() => setListOpen(true)}
+        />
       )}
     </View>
   );
@@ -128,17 +147,22 @@ function Home({
   onClose,
   onOpen,
   onNew,
+  onViewAll,
 }: {
   ui: Ui;
   onClose?: () => void;
   onOpen: (id: string) => void;
   onNew: () => void;
+  onViewAll: () => void;
 }) {
   const { theme, strings, styles } = ui;
   const { conversations, ready, error } = useConversations();
   const unread = useOpenDeskState((state) => state.unread);
   const config = useOpenDeskState((state) => state.config);
   const name = config?.title || config?.workspace_name || strings.support;
+  const shown = conversations.slice(0, HOME_CONVERSATION_LIMIT);
+  const hidden = conversations.slice(HOME_CONVERSATION_LIMIT);
+  const hiddenUnread = hidden.reduce((total, conversation) => total + (unread[conversation.id] ?? 0), 0);
 
   return (
     <View style={styles.flex}>
@@ -177,7 +201,7 @@ function Home({
         {ready && conversations.length > 0 ? (
           <View style={styles.card}>
             <Text style={styles.cardHead}>{strings.yourConversations}</Text>
-            {conversations.map((conversation, index) => (
+            {shown.map((conversation, index) => (
               <ConversationRow
                 key={conversation.id}
                 ui={ui}
@@ -187,6 +211,21 @@ function Home({
                 onOpen={onOpen}
               />
             ))}
+            {hidden.length > 0 ? (
+              <Pressable
+                accessibilityRole="button"
+                onPress={onViewAll}
+                style={({ pressed }) => [styles.viewAll, pressed && { backgroundColor: theme.bg3 }]}
+              >
+                <Text style={styles.viewAllText}>{format(strings.viewAll, { count: conversations.length })}</Text>
+                {hiddenUnread > 0 ? (
+                  <View style={styles.unread}>
+                    <Text style={styles.unreadText}>{hiddenUnread}</Text>
+                  </View>
+                ) : null}
+                <ChevronIcon color={theme.fg4} size={14} direction="right" />
+              </Pressable>
+            ) : null}
           </View>
         ) : null}
 
@@ -218,6 +257,94 @@ function Home({
       <Pressable accessibilityRole="link" onPress={() => Linking.openURL('https://opendesk.sh')} style={styles.foot}>
         <Text style={styles.footText}>{strings.poweredBy}</Text>
       </Pressable>
+    </View>
+  );
+}
+
+/** Every conversation, with a search box; "Send us a message" stays pinned below the list. */
+function AllConversations({
+  ui,
+  onBack,
+  onClose,
+  onOpen,
+  onNew,
+}: {
+  ui: Ui;
+  onBack: () => void;
+  onClose?: () => void;
+  onOpen: (id: string) => void;
+  onNew: () => void;
+}) {
+  const { theme, strings, styles } = ui;
+  const { conversations } = useConversations();
+  const unread = useOpenDeskState((state) => state.unread);
+  const [query, setQuery] = useState('');
+  const [focused, setFocused] = useState(false);
+  const matches = useMemo(() => searchConversations(conversations, query), [conversations, query]);
+
+  return (
+    <View style={styles.flex}>
+      <View style={styles.head}>
+        <IconButton ui={ui} label={strings.back} onPress={onBack} icon={<ChevronIcon color={theme.fg3} direction="left" />} />
+        <View style={styles.headMain}>
+          <Text style={styles.title} numberOfLines={1}>
+            {strings.yourConversations}
+          </Text>
+          <Text style={styles.titleSub} numberOfLines={1}>
+            {format(strings.conversationCount, { count: conversations.length })}
+          </Text>
+        </View>
+        {onClose ? <IconButton ui={ui} label={strings.closeChat} onPress={onClose} icon={<CloseIcon color={theme.fg3} />} /> : null}
+      </View>
+
+      <View style={styles.searchWrap}>
+        <View style={[styles.search, focused && styles.cbarFocus]}>
+          <SearchIcon color={theme.fg4} size={15} />
+          <TextInput
+            style={styles.searchInput}
+            value={query}
+            onChangeText={setQuery}
+            onFocus={() => setFocused(true)}
+            onBlur={() => setFocused(false)}
+            placeholder={strings.searchConversations}
+            placeholderTextColor={theme.fg4}
+            accessibilityLabel={strings.searchConversations}
+            autoCorrect={false}
+            autoCapitalize="none"
+            returnKeyType="search"
+          />
+          {query ? (
+            <Pressable accessibilityRole="button" accessibilityLabel={strings.clearSearch} onPress={() => setQuery('')} hitSlop={8}>
+              <CloseIcon color={theme.fg3} size={11} />
+            </Pressable>
+          ) : null}
+        </View>
+      </View>
+
+      <FlatList
+        style={styles.flex}
+        data={matches}
+        keyExtractor={(conversation) => conversation.id}
+        keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="on-drag"
+        contentContainerStyle={matches.length === 0 ? styles.emptyScroll : styles.listBody}
+        renderItem={({ item, index }) => (
+          <ConversationRow ui={ui} conversation={item} unread={unread[item.id] ?? 0} first={index === 0} onOpen={onOpen} />
+        )}
+        ListEmptyComponent={
+          <View style={styles.empty}>
+            <Text style={styles.emptyTitle}>{format(strings.noMatches, { query: query.trim() })}</Text>
+            <Text style={styles.emptyText}>{strings.noMatchesHint}</Text>
+          </View>
+        }
+      />
+
+      <View style={styles.listFoot}>
+        <Pressable accessibilityRole="button" onPress={onNew} style={({ pressed }) => [styles.primary, pressed && styles.pressed]}>
+          <Text style={styles.primaryText}>{strings.sendMessage}</Text>
+          <ArrowIcon color={theme.accentFg} size={15} />
+        </Pressable>
+      </View>
     </View>
   );
 }
@@ -680,6 +807,7 @@ function Bubble({
   const avatar = message ? (message.author.user?.avatar_url ?? bot?.avatar_url) : bot?.avatar_url;
   const botLook = bot?.look ?? fallbackBot?.look;
   const text = message ? (message.body_text ?? '') : (reply?.text ?? '');
+  const body = useMemo(() => bodyOf(message, reply, mine, ai), [message, reply, mine, ai]);
   const local = message?.id.startsWith('local-') === true;
   const action = message?.ai_action;
   const tools = reply?.tools ?? [];
@@ -724,7 +852,7 @@ function Bubble({
         </View>
       ) : null}
 
-      {text || reply ? (
+      {text || body.blocks.length > 0 || reply ? (
         <View
           style={[
             styles.msg,
@@ -733,7 +861,40 @@ function Bubble({
             local && styles.sendingMsg,
           ]}
         >
-          {text ? <Text style={[styles.msgText, mine && { color: theme.accentFg }]}>{text}</Text> : <Dots color={theme.ai} />}
+          {mine ? (
+            <Text style={[styles.msgText, { color: theme.accentFg }]}>{text}</Text>
+          ) : body.blocks.length > 0 ? (
+            <RichText
+              blocks={body.blocks}
+              textStyle={styles.msgText}
+              codeBackground={ai ? theme.bg2 : theme.line}
+              quoteColor={theme.line2}
+              mono={theme.mono}
+            />
+          ) : (
+            <Dots color={theme.ai} />
+          )}
+        </View>
+      ) : null}
+
+      {body.sources.length > 0 ? (
+        <View style={styles.sources}>
+          {body.sources.map((source) => (
+            <Pressable
+              key={source.href}
+              accessibilityRole="link"
+              accessibilityHint={hostOf(source.href)}
+              onPress={() => {
+                Linking.openURL(source.href).catch(() => undefined);
+              }}
+              style={({ pressed }) => [styles.src, pressed && { borderColor: theme.aiLine, backgroundColor: theme.aiSoft }]}
+            >
+              <ArrowIcon color={theme.ai} size={11} angle={-45} />
+              <Text style={styles.srcText} numberOfLines={1}>
+                {source.title}
+              </Text>
+            </Pressable>
+          ))}
         </View>
       ) : null}
 
@@ -773,6 +934,23 @@ function Bubble({
       {last && message ? <Text style={styles.meta}>{local ? strings.sending : clockTime(message.created_at)}</Text> : null}
     </View>
   );
+}
+
+/**
+ * What a bubble shows: the visitor's own text as typed; stored replies from their HTML (links
+ * included), falling back to markdown in the text; AI answers still streaming as markdown. An AI
+ * answer's trailing list of links becomes its sources.
+ */
+function bodyOf(message: Message | undefined, reply: AIReply | undefined, mine: boolean, ai: boolean): { blocks: Block[]; sources: Source[] } {
+  if (mine) {
+    return { blocks: [], sources: [] };
+  }
+  if (reply && !message) {
+    return { blocks: parseMarkdown(reply.text, true), sources: [] };
+  }
+  const blocks = message?.body_html?.trim() ? parseHtml(message.body_html, ai) : parseMarkdown(message?.body_text ?? '');
+
+  return ai ? extractSources(blocks) : { blocks, sources: [] };
 }
 
 function ActionCard({
@@ -1168,6 +1346,45 @@ function createStyles(t: ChatTheme) {
     iconBtn: { width: 30, height: 30, borderRadius: Math.min(r.ctl, 15), alignItems: 'center', justifyContent: 'center' },
 
     homeBody: { padding: 16, gap: 12 },
+    viewAll: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 8,
+      paddingVertical: 11,
+      paddingHorizontal: 14,
+      borderTopWidth: 1,
+      borderTopColor: t.line,
+    },
+    viewAllText: { flex: 1, fontSize: 13, fontWeight: '500', color: t.fg2 },
+    searchWrap: { paddingHorizontal: 12, paddingTop: 10, paddingBottom: 6 },
+    search: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 8,
+      height: 38,
+      paddingHorizontal: 11,
+      borderWidth: 1,
+      borderColor: t.line,
+      borderRadius: r.bar,
+      backgroundColor: t.bg,
+    },
+    searchInput: {
+      flex: 1,
+      height: 36,
+      paddingVertical: 0,
+      fontSize: 14,
+      color: t.fg,
+      ...(Platform.OS === 'web' ? ({ outlineStyle: 'none' } as object) : {}),
+    },
+    listBody: { paddingBottom: 8 },
+    listFoot: {
+      paddingHorizontal: 12,
+      paddingTop: 8,
+      paddingBottom: 12,
+      borderTopWidth: 1,
+      borderTopColor: t.line,
+      backgroundColor: t.bg,
+    },
     card: { borderWidth: 1, borderColor: t.line, borderRadius: r.card, backgroundColor: t.bg, overflow: 'hidden' },
     cardHead: {
       paddingHorizontal: 14,
@@ -1245,6 +1462,21 @@ function createStyles(t: ChatTheme) {
     msgMe: { backgroundColor: t.accent },
     msgThem: { backgroundColor: t.bg2 },
     msgAi: { backgroundColor: t.bg3, borderWidth: 1, borderColor: t.line },
+    sources: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 6 },
+    src: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 6,
+      maxWidth: 240,
+      height: 26,
+      paddingLeft: 8,
+      paddingRight: 10,
+      borderRadius: r.ctl,
+      borderWidth: 1,
+      borderColor: t.line,
+      backgroundColor: t.bg,
+    },
+    srcText: { flexShrink: 1, fontSize: 12, color: t.fg2 },
     msgText: { fontSize: 13.5, lineHeight: 19.5, color: t.fg },
     sendingMsg: { opacity: 0.7 },
     meta: { fontFamily: t.mono, fontSize: 10, color: t.fg4, marginTop: 3, marginHorizontal: 4 },

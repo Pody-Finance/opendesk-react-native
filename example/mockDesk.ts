@@ -26,6 +26,22 @@ export function createMockDesk() {
       last_message_preview: 'Got it now, thanks!',
       ai_handoff: true,
     },
+    ...(
+      [
+        ['h1', 'Refund for order #1031', 'Your refund is on its way', 60 * 26],
+        ['h2', 'Delivery delay', 'The courier says it will arrive Friday', 60 * 50],
+        ['h3', 'Change delivery address', 'Done, the new address is saved', 60 * 24 * 4],
+        ['h4', 'Promo code not working', 'Here is a fresh code for you', 60 * 24 * 9],
+        ['h5', 'Café voucher', 'Enjoy your coffee!', 60 * 24 * 20],
+      ] as const
+    ).map(([id, subject, preview, minutes]): Conversation => ({
+      id,
+      subject,
+      status: 'closed',
+      last_message_at: minutesAgo(minutes),
+      last_message_preview: preview,
+      ai_handoff: false,
+    })),
   ];
   const messages: Record<string, Message[]> = {
     c1: [
@@ -77,7 +93,8 @@ export function createMockDesk() {
   }
 
   /** The bot checks the help center, streams an answer word by word, then the stored message lands. */
-  async function aiAnswer(ticket: string, text: string) {
+  /** `text` streams as markdown; the stored message carries `html`, as openDesk's AI replies do. */
+  async function aiAnswer(ticket: string, text: string, html: string) {
     const replyId = `r${++seq}`;
     push('live', { type: 'ai.reply.started', data: { reply_id: replyId, ticket_id: ticket, bot } });
     await sleep(500);
@@ -88,7 +105,7 @@ export function createMockDesk() {
       push('live', { type: 'ai.reply.delta', data: { reply_id: replyId, ticket_id: ticket, text: word } });
       await sleep(40);
     }
-    const message = msg(ticket, 'outbound', text, now(), { bot, ai: true });
+    const message = { ...msg(ticket, 'outbound', text.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1').replace(/\*\*|\s*\[\d\]/g, ''), now(), { bot, ai: true }), body_html: html };
     push('live', { type: 'ai.reply.ended', data: { reply_id: replyId, ticket_id: ticket, message_id: message.id } });
     deliver(message);
   }
@@ -182,7 +199,9 @@ export function createMockDesk() {
       messages[id] = [first];
       void aiAnswer(
         id,
-        "Thanks for reaching out. Order confirmations usually arrive within 10 minutes. If yours hasn't, check your spam folder or share your order number and I'll look it up.",
+        "Thanks for reaching out. Order confirmations usually arrive within **10 minutes** [1]. If yours hasn't, check your spam folder or follow [Where's my confirmation email?](https://example.com/help/confirmation-email).",
+        '<p>Thanks for reaching out. Order confirmations usually arrive within <strong>10 minutes</strong>. If yours hasn&#39;t, check your spam folder or follow <a href="https://example.com/help/confirmation-email">Where&#39;s my confirmation email?</a>.</p>' +
+          '<ul><li><a href="https://example.com/help/confirmation-email">Where&#39;s my confirmation email?</a></li><li><a href="https://example.com/help/order-status">Track your order</a></li></ul>',
       );
 
       return json({ conversation, message: first }, 201);

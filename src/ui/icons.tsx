@@ -134,6 +134,33 @@ export function ChatIcon({ color, size = 22 }: IconProps) {
   );
 }
 
+/** A magnifying glass. */
+export function SearchIcon({ color, size = 16 }: IconProps) {
+  const lens = size * 0.56;
+
+  return (
+    <Box size={size}>
+      <View
+        style={{
+          position: 'absolute',
+          left: size * 0.12,
+          top: size * 0.12,
+          width: lens,
+          height: lens,
+          borderRadius: lens / 2,
+          borderWidth: stroke,
+          borderColor: color,
+        }}
+      />
+      <Line
+        length={size * 0.32}
+        color={color}
+        style={{ left: size * 0.58, top: size * 0.74, transform: [{ rotate: '45deg' }] }}
+      />
+    </Box>
+  );
+}
+
 export function PersonIcon({ color, size = 16 }: IconProps) {
   return (
     <Box size={size}>

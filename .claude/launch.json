@@ -1,0 +1,17 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "expo-example-web",
+      "runtimeExecutable": "cmd",
+      "runtimeArgs": ["/c", "cd /d ..\\opendesk-expo-example && npx expo start --port 8082"],
+      "port": 8082
+    },
+    {
+      "name": "sdk-preview",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": ["run", "example"],
+      "port": 8774
+    }
+  ]
+}
