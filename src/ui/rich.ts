@@ -2,8 +2,11 @@
  * Turns message bodies into a small block/inline tree that React Native can render, the way
  * openDesk's web widget does: stored messages from `body_html`, AI answers still streaming (and
  * messages with only `body_text`) from the widget's markdown subset. A trailing list of links in
- * an AI answer becomes its sources.
+ * an AI answer becomes its sources. Web addresses and emails written out as text become links with
+ * short labels (`example.com/orders/1042/tracking`), as the web widget shows them.
  */
+
+import { linkParts, shortLabel } from './links';
 
 export type Inline =
   | { kind: 'text'; text: string }
@@ -51,6 +54,41 @@ export function textOf(inlines: Inline[]): string {
     .join('');
 }
 
+/**
+ * Plain text with its web addresses and emails as links. With `shorten`, an address shows a short
+ * label; without it, exactly as written.
+ */
+function linkify(text: string, shorten = true): Inline[] {
+  return linkParts(text, shorten).map(
+    (part): Inline =>
+      part.href ? { kind: 'link', href: part.href, children: [{ kind: 'text', text: part.text }] } : { kind: 'text', text: part.text },
+  );
+}
+
+/** A link; one whose text is just its own address shows the address's short label instead. */
+function link(href: string, children: Inline[]): Inline {
+  const label = textOf(children).trim();
+  const isAddress = /^(https?:\/\/|www\.)\S+$/i.test(label) && children.every((child) => child.kind === 'text');
+
+  return { kind: 'link', href, children: isAddress ? [{ kind: 'text', text: shortLabel(href) }] : children };
+}
+
+/** The visitor's own message: their text as typed, with its addresses and emails as links shown in full. */
+export function parseText(text: string): Block[] {
+  const inlines: Inline[] = [];
+  text
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .forEach((line, index) => {
+      if (index > 0) {
+        inlines.push({ kind: 'break' });
+      }
+      inlines.push(...linkify(line, false));
+    });
+
+  return textOf(inlines).trim() ? [{ kind: 'paragraph', inlines }] : [];
+}
+
 // ---------------------------------------------------------------------------------------------
 // Markdown: the web widget's subset (bold, italic, code, links, bare URLs, lists, headings,
 // quotes, fences), including its clean-ups for text that is still streaming in.
@@ -58,8 +96,8 @@ export function textOf(inlines: Inline[]): string {
 
 const CITATIONS = /[ \t]*\[\d{1,3}(?:\s*,\s*\d{1,3})*\](?!\()/g;
 const PARTIAL_CITATION = /[ \t]*\[\d{0,3}(?:\s*,\s*\d{0,3})*$/;
-const INLINE =
-  /(\*\*([^*\n]+?)\*\*)|(`([^`\n]+?)`)|(\[([^\]\n]+)\]\(([^)\s]+)\))|((^|[^\w*])\*([^*\s][^*\n]*?)\*(?![\w*]))|(https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"])/g;
+// Bold, code, [links](…) and *italic*; addresses in the text between them are linked by `linkify`.
+const INLINE = /(\*\*([^*\n]+?)\*\*)|(`([^`\n]+?)`)|(\[([^\]\n]+)\]\(([^)\s]+)\))|((^|[^\w*])\*([^*\s][^*\n]*?)\*(?![\w*]))/g;
 const BULLET = /^\s{0,3}[-*+]\s+(.*)$/;
 const NUMBERED = /^\s{0,3}\d{1,3}[.)]\s+(.*)$/;
 const HEADING = /^\s{0,3}#{1,6}\s+(.*)$/;
@@ -98,7 +136,7 @@ function markdownInlines(text: string): Inline[] {
 
   for (let match = pattern.exec(text); match; match = pattern.exec(text)) {
     if (match.index > last) {
-      inlines.push({ kind: 'text', text: text.slice(last, match.index) });
+      inlines.push(...linkify(text.slice(last, match.index)));
     }
     if (match[1]) {
       inlines.push({ kind: 'bold', children: markdownInlines(match[2]!) });
@@ -106,21 +144,17 @@ function markdownInlines(text: string): Inline[] {
       inlines.push({ kind: 'code', text: match[4]! });
     } else if (match[5]) {
       const href = match[7]!;
-      inlines.push(
-        isSafeHref(href) ? { kind: 'link', href, children: markdownInlines(match[6]!) } : { kind: 'text', text: match[6]! },
-      );
+      inlines.push(isSafeHref(href) ? link(href, markdownInlines(match[6]!)) : { kind: 'text', text: match[6]! });
     } else if (match[8]) {
       if (match[9]) {
         inlines.push({ kind: 'text', text: match[9] });
       }
       inlines.push({ kind: 'italic', children: markdownInlines(match[10]!) });
-    } else if (match[11]) {
-      inlines.push({ kind: 'link', href: match[11], children: [{ kind: 'text', text: match[11] }] });
     }
     last = match.index + match[0].length;
   }
   if (last < text.length) {
-    inlines.push({ kind: 'text', text: text.slice(last) });
+    inlines.push(...linkify(text.slice(last)));
   }
 
   return inlines;
@@ -341,13 +375,15 @@ function textContent(nodes: Node[]): string {
   return nodes.map((node) => (typeof node === 'string' ? node : node.tag === 'br' ? '\n' : textContent(node.children))).join('');
 }
 
-function htmlInlines(nodes: Node[], citations: boolean): Inline[] {
+/** `inLink`: inside an `<a>`, whose text is never linked again. */
+function htmlInlines(nodes: Node[], citations: boolean, inLink = false): Inline[] {
   const inlines: Inline[] = [];
 
   for (const node of nodes) {
     if (typeof node === 'string') {
-      const text = node.replace(/[ \t\r\n\f]+/g, ' ');
-      inlines.push({ kind: 'text', text: citations ? text.replace(CITATIONS, '') : text });
+      const collapsed = node.replace(/[ \t\r\n\f]+/g, ' ');
+      const text = citations ? collapsed.replace(CITATIONS, '') : collapsed;
+      inlines.push(...(inLink ? [{ kind: 'text', text } as const] : linkify(text)));
       continue;
     }
     switch (node.tag) {
@@ -361,11 +397,11 @@ function htmlInlines(nodes: Node[], citations: boolean): Inline[] {
         break;
       case 'strong':
       case 'b':
-        inlines.push({ kind: 'bold', children: htmlInlines(node.children, citations) });
+        inlines.push({ kind: 'bold', children: htmlInlines(node.children, citations, inLink) });
         break;
       case 'em':
       case 'i':
-        inlines.push({ kind: 'italic', children: htmlInlines(node.children, citations) });
+        inlines.push({ kind: 'italic', children: htmlInlines(node.children, citations, inLink) });
         break;
       case 'code':
       case 'kbd':
@@ -374,9 +410,9 @@ function htmlInlines(nodes: Node[], citations: boolean): Inline[] {
         break;
       case 'a': {
         const href = node.attrs.href ?? '';
-        const children = htmlInlines(node.children, citations);
-        if (isSafeHref(href)) {
-          inlines.push({ kind: 'link', href: href.trim(), children });
+        const children = htmlInlines(node.children, citations, true);
+        if (isSafeHref(href) && !inLink) {
+          inlines.push(link(href.trim(), children));
         } else {
           inlines.push(...children);
         }
@@ -386,7 +422,7 @@ function htmlInlines(nodes: Node[], citations: boolean): Inline[] {
         if (BLOCK.has(node.tag) && inlines.length > 0) {
           inlines.push({ kind: 'break' });
         }
-        inlines.push(...htmlInlines(node.children, citations));
+        inlines.push(...htmlInlines(node.children, citations, inLink));
     }
   }
 

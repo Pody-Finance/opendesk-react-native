@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Conversation } from '../types';
-import { searchConversations } from '../ui/conversations';
+import { searchConversations } from '../conversations';
 
 function conversation(id: string, subject: string, preview: string): Conversation {
   return { id, subject, status: 'open', last_message_at: '2026-10-24T10:00:00Z', last_message_preview: preview, ai_handoff: false };

@@ -20,14 +20,13 @@ import {
   type ViewStyle,
 } from 'react-native';
 import { needsEmail, type AIReply } from '../client';
-import { isFinished } from '../conversations';
+import { HOME_CONVERSATION_LIMIT, isFinished, searchConversations } from '../conversations';
 import { useConversation, useConversations, useOpenDesk, useOpenDeskState } from '../react';
 import type { Attachment, BotRef, Conversation, Message, UploadFile, WidgetConfig } from '../types';
 import { BotFace } from './BotFace';
-import { HOME_CONVERSATION_LIMIT, searchConversations } from './conversations';
 import { ArrowIcon, CheckIcon, ChevronIcon, CloseIcon, MailIcon, PaperclipIcon, PersonIcon, SearchIcon, SparkIcon } from './icons';
 import { useKeyboardInset } from './keyboard';
-import { extractSources, hostOf, parseHtml, parseMarkdown, type Block, type Source } from './rich';
+import { extractSources, hostOf, parseHtml, parseMarkdown, parseText, type Block, type Source } from './rich';
 import { RichText } from './RichText';
 import { defaultStrings, format, type ChatStrings } from './strings';
 import { makeTheme, type ChatTheme } from './theme';
@@ -912,7 +911,13 @@ function Bubble({
           ]}
         >
           {mine ? (
-            <Text style={[styles.msgText, { color: theme.accentFg }]}>{text}</Text>
+            <RichText
+              blocks={body.blocks}
+              textStyle={StyleSheet.flatten([styles.msgText, { color: theme.accentFg }])}
+              codeBackground={theme.line}
+              quoteColor={theme.line2}
+              mono={theme.mono}
+            />
           ) : body.blocks.length > 0 ? (
             <RichText
               blocks={body.blocks}
@@ -987,13 +992,13 @@ function Bubble({
 }
 
 /**
- * What a bubble shows: the visitor's own text as typed; stored replies from their HTML (links
- * included), falling back to markdown in the text; AI answers still streaming as markdown. An AI
- * answer's trailing list of links becomes its sources.
+ * What a bubble shows: the visitor's own text as typed, its addresses tappable; stored replies from
+ * their HTML (links included), falling back to markdown in the text; AI answers still streaming as
+ * markdown. An AI answer's trailing list of links becomes its sources.
  */
 function bodyOf(message: Message | undefined, reply: AIReply | undefined, mine: boolean, ai: boolean): { blocks: Block[]; sources: Source[] } {
   if (mine) {
-    return { blocks: [], sources: [] };
+    return { blocks: parseText(message?.body_text ?? ''), sources: [] };
   }
   if (reply && !message) {
     return { blocks: parseMarkdown(reply.text, true), sources: [] };

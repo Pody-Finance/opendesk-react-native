@@ -154,7 +154,7 @@ The chat keeps its composer above the keyboard by measuring where it sits on scr
 - **React Native's `<Modal>` on Android** is a separate window that gets no keyboard events, so the composer stays under the keyboard. Show the chat as a screen, or as a full-screen view over your app, instead.
 - **An iOS page sheet** (`presentationStyle="pageSheet"`, or a sheet-style navigation modal) starts below the top of the screen. Pass the sheet's distance from the top as `keyboardVerticalOffset`, or present it full screen.
 
-The home screen lists open conversations first, then finished ones, six at most. Finished conversations over 30 days old move under **See older conversations**. Replies keep their formatting (paragraphs, lists, bold, italic, code, quotes), and their links can be tapped, as on the web. Web addresses and emails written out as text become links too, with short labels (`example.com/orders/1042/tracking`). A reply an API key writes as one of your bots shows that bot's face and name, with the AI pill.
+The home screen lists the three latest conversations. **See older conversations** opens the full list, with a search box that matches a conversation's subject and last message. Replies keep their formatting (paragraphs, headings, lists, bold, italic, code, quotes), and their links can be tapped, as on the web. An AI answer's sources show as chips under it. Web addresses and emails written out as text become links too, with short labels in replies (`example.com/orders/1042/tracking`) and in full in the visitor's own messages. A reply an API key writes as one of your bots shows that bot's face and name, with the AI pill.
 
 Tapping an attached image opens it inside the chat. On Android, the back button closes it.
 
@@ -180,9 +180,9 @@ await client.rateMessage(conversationId, messageId, 'up');
 
 Render messages with `message.client_id ?? message.id` as the key. That keeps a bubble mounted when its optimistic copy or streamed AI answer is replaced by the stored message.
 
-Draw a team or AI reply from `message.body_html`, not `body_text`. openDesk makes `body_text` by stripping the HTML's tags, so a link written with words ("see our returns policy") keeps its words and loses its address. `htmlBlocks(message.body_html)` turns the HTML into paragraphs, lists, quotes and code made of styled runs, each with an `href` when it's a link. `markdownBlocks(reply.text, true)` does the same for an AI answer that is still streaming.
+Draw a team or AI reply from `message.body_html`, not `body_text`. openDesk makes `body_text` by stripping the HTML's tags, so a link written with words ("see our returns policy") keeps its words and loses its address. `parseHtml(message.body_html, message.ai)` turns the HTML into paragraphs, headings, lists, quotes and code made of inlines, with a `link` inline (and its `href`) for each link. `parseMarkdown(reply.text, true)` does the same for an AI answer that is still streaming, and `parseText(message.body_text)` for the visitor's own message. `extractSources(blocks)` splits an AI answer's trailing list of links into sources. `<RichText blocks={blocks} textStyle={…} codeBackground={…} quoteColor={…} mono={…} />` draws the blocks with tappable links.
 
-`homeConversations(conversations)` returns what the web widget's home screen shows, and how many more there are. `sortConversations` puts open conversations first. `state.teaser` is the latest unread reply, and `client.dismissTeaser()` hides it.
+`searchConversations(conversations, query)` keeps the conversations whose subject or last message contain every word of the query, ignoring case and accents. `state.teaser` is the latest unread reply, and `client.dismissTeaser()` hides it.
 
 ## Preview
 
@@ -190,7 +190,7 @@ Draw a team or AI reply from `message.body_html`, not `body_text`. openDesk make
 npm run example
 ```
 
-This runs `OpenDeskChat` in the browser on port 8774, through react-native-web, against a mock openDesk (`example/mockDesk.ts`). The mock covers the email form and verification (including the move to another contact), AI streaming, tool checks, an AI action to confirm, agent typing, handoff, attachments, short links, a reply from an API key's bot, older conversations, and unread badges with the launcher's reply preview. It needs no server. The preview starts as an anonymous visitor; open it with `?signed-in` to chat as an identified user.
+This runs `OpenDeskChat` in the browser on port 8774, through react-native-web, against a mock openDesk (`example/mockDesk.ts`). The mock covers the email form and verification (including the move to another contact), AI streaming, tool checks, an AI action to confirm, agent typing, handoff, attachments, short links, a reply from an API key's bot, older conversations and search, and unread badges with the launcher's reply preview. It needs no server. The preview starts as an anonymous visitor; open it with `?signed-in` to chat as an identified user.
 
 ## Notes
 
