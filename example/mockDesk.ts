@@ -1,6 +1,6 @@
 import type { Fetcher } from '../src/api';
 import type { RealtimeChannel, RealtimeSocket, SocketFactory } from '../src/realtime';
-import type { Attachment, Conversation, Message } from '../src/types';
+import type { Attachment, BotRef, Conversation, Message, Verification } from '../src/types';
 
 /**
  * An in-memory openDesk for the preview: answers the widget REST calls and plays an agent
@@ -14,6 +14,33 @@ export function createMockDesk() {
   const now = () => new Date().toISOString();
   const agent = { id: 'u1', name: 'Sam Lee', email: 'sam@example.com', avatar_url: null };
   const bot = { id: 'b1', name: 'Acme Bot', avatar_url: '' };
+  /** A bot an API key speaks as: the workspace's own AI, with a face of its own. */
+  const keyBot: BotRef = {
+    id: 'b2',
+    name: 'Orders Assistant',
+    avatar_url: '',
+    look: { kind: 'built', shape: 'squircle', fill: { type: 'gradient', color: '#a7f3d0', to: '#047857' }, eyes: 'dots', mouth: 'smile' },
+  };
+  // The visitor: the address the email form took, and whether they opened the link sent to it.
+  let contactId = 'contact-1';
+  let email: string | null = null;
+  let verified = false;
+  let linkSentAt: number | null = null;
+  const verification = (): Verification => {
+    if (verified) {
+      return { status: 'verified', email: null, sent_at: null, resend_at: null };
+    }
+    if (!email) {
+      return { status: 'none', email: null, sent_at: null, resend_at: null };
+    }
+
+    return {
+      status: 'unverified',
+      email,
+      sent_at: linkSentAt ? new Date(linkSentAt).toISOString() : null,
+      resend_at: linkSentAt ? new Date(linkSentAt + 30_000).toISOString() : null,
+    };
+  };
   const uploads = new Map<string, Attachment>();
   const attached = (list: string[] | undefined) => (list ?? []).flatMap((id) => uploads.get(id) ?? []);
 
@@ -25,6 +52,26 @@ export function createMockDesk() {
       last_message_at: minutesAgo(42),
       last_message_preview: 'Got it now, thanks!',
       ai_handoff: true,
+      unread: 0,
+    },
+    // Finished over 30 days ago: off the home screen, under "See older conversations".
+    {
+      id: 'c-old-1',
+      subject: 'Billing address change',
+      status: 'closed',
+      last_message_at: minutesAgo(60 * 24 * 41),
+      last_message_preview: 'Updated, thank you.',
+      ai_handoff: false,
+      unread: 0,
+    },
+    {
+      id: 'c-old-2',
+      subject: 'Password reset',
+      status: 'solved',
+      last_message_at: minutesAgo(60 * 24 * 75),
+      last_message_preview: 'That worked.',
+      ai_handoff: false,
+      unread: 0,
     },
     ...(
       [
@@ -46,7 +93,10 @@ export function createMockDesk() {
   const messages: Record<string, Message[]> = {
     c1: [
       msg('c1', 'inbound', "I placed an order this morning but haven't received a confirmation email.", minutesAgo(50)),
-      msg('c1', 'outbound', 'Sorry about that, Jamie. I found your order and resent the confirmation. Can you check your inbox?', minutesAgo(45), { user: agent }),
+      msg('c1', 'outbound', '', minutesAgo(45), {
+        user: agent,
+        html: '<p>Sorry about that, Jamie. I found your order and resent the confirmation. Can you check your inbox? It\'s also under <a href="https://example.com/account/orders">Your orders</a>.</p>',
+      }),
       msg('c1', 'inbound', 'Got it now, thanks!', minutesAgo(42)),
     ],
   };
@@ -56,9 +106,9 @@ export function createMockDesk() {
     direction: Message['direction'],
     body: string,
     at = now(),
-    extra: Partial<Message['author']> & { ai?: boolean; ai_action?: Message['ai_action'] } = {},
+    extra: Partial<Message['author']> & { ai?: boolean; ai_action?: Message['ai_action']; html?: string } = {},
   ): Message {
-    const { ai, ai_action, ...author } = extra;
+    const { ai, ai_action, html, ...author } = extra;
 
     return {
       id: `m${++ids}`,
@@ -66,8 +116,9 @@ export function createMockDesk() {
       kind: 'reply',
       direction,
       author: { type: direction === 'inbound' ? 'contact' : author.bot ? 'system' : 'user', ...author },
-      body_text: body,
-      body_html: '',
+      // Like openDesk: body_text is body_html with every tag stripped, so a link keeps only its words.
+      body_text: html ? stripTags(html) : body,
+      body_html: html ?? '',
       attachments: null,
       created_at: at,
       ai,
@@ -88,12 +139,17 @@ export function createMockDesk() {
     if (conversation && type === 'message.created') {
       conversation.last_message_at = message.created_at;
       conversation.last_message_preview = message.body_text.slice(0, 140);
+      if (message.direction === 'outbound') {
+        conversation.unread = (conversation.unread ?? 0) + 1;
+      }
     }
     push('event', { id: `e${++seq}`, seq, type, occurred_at: now(), data: { ticket_id: message.ticket_id, message } });
   }
 
-  /** The bot checks the help center, streams an answer word by word, then the stored message lands. */
-  /** `text` streams as markdown; the stored message carries `html`, as openDesk's AI replies do. */
+  /**
+   * The bot checks the help center, streams an answer word by word, then the stored message lands.
+   * `text` streams as markdown; the stored message carries `html`, as openDesk's AI replies do.
+   */
   async function aiAnswer(ticket: string, text: string, html: string) {
     const replyId = `r${++seq}`;
     push('live', { type: 'ai.reply.started', data: { reply_id: replyId, ticket_id: ticket, bot } });
@@ -105,7 +161,7 @@ export function createMockDesk() {
       push('live', { type: 'ai.reply.delta', data: { reply_id: replyId, ticket_id: ticket, text: word } });
       await sleep(40);
     }
-    const message = { ...msg(ticket, 'outbound', text.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1').replace(/\*\*|\s*\[\d\]/g, ''), now(), { bot, ai: true }), body_html: html };
+    const message = msg(ticket, 'outbound', '', now(), { bot, ai: true, html });
     push('live', { type: 'ai.reply.ended', data: { reply_id: replyId, ticket_id: ticket, message_id: message.id } });
     deliver(message);
   }
@@ -163,6 +219,8 @@ export function createMockDesk() {
         attachments: true,
         attachment_extensions: ['.png', '.jpg', '.jpeg', '.pdf'],
         ai_answers: true,
+        require_email: true,
+        sound: false,
         bot: { id: bot.id, name: bot.name, role: '', avatar_url: '', greeting: '' },
         team: [{ name: 'Sam Lee', avatar_url: null }],
         topics: [],
@@ -174,17 +232,44 @@ export function createMockDesk() {
         return new Response(null, { status: 204 });
       }
 
+      if (body.email && body.email !== email) {
+        email = body.email;
+        verified = Boolean(body.user_hash);
+        linkSentAt = null;
+      }
+      const unread = conversations.filter((c) => c.unread).map((c) => messages[c.id]?.slice(-1)[0] ?? null);
+
       return json({
-        visitor_token: 'od_vis_preview',
-        contact: { id: 'contact-1', name: body.name ?? 'Jamie Rivera', email: body.email ?? null, avatar_url: null },
+        visitor_token: `od_vis_${contactId}`,
+        contact: { id: contactId, name: body.name ?? '', email, avatar_url: null },
+        email_collected: email !== null,
         ws_token: `x.${btoa(JSON.stringify({ wid: 'ws-preview' }))}.y`,
         gateway_url: 'wss://preview.invalid/socket/widget',
+        unread: conversations.reduce((total, c) => total + (c.unread ?? 0), 0),
+        unread_latest: unread.find((m) => m?.direction === 'outbound') ?? null,
+        verification: verification(),
       });
+    }
+    // One link while one still works; another 30 seconds after the last (a minute on openDesk).
+    if (path === '/v1/widget/verification' && method === 'POST') {
+      const current = verification();
+      if (current.status !== 'unverified' || (current.sent_at && body.resend !== true)) {
+        return json(current);
+      }
+      if (linkSentAt && Date.now() < linkSentAt + 30_000) {
+        return json({ status: 429, title: 'Too Many Requests', code: 'verification_too_soon', detail: 'A verification email was sent a moment ago.' }, 429);
+      }
+      linkSentAt = Date.now();
+
+      return json(verification());
     }
     if (path === '/v1/widget/conversations' && method === 'GET') {
       return json({ data: conversations });
     }
     if (path === '/v1/widget/conversations' && method === 'POST') {
+      if (!email) {
+        return json({ status: 422, title: 'Unprocessable', code: 'email_required', detail: 'Leave an email address first.' }, 422);
+      }
       const id = `c${conversations.length + 1}`;
       const first = { ...msg(id, 'inbound', body.body ?? ''), attachments: attached(body.attachment_ids) };
       const conversation: Conversation = {
@@ -194,20 +279,16 @@ export function createMockDesk() {
         last_message_at: first.created_at,
         last_message_preview: first.body_text,
         ai_handoff: false,
+        unread: 0,
       };
       conversations.unshift(conversation);
       messages[id] = [first];
-      void aiAnswer(
-        id,
-        "Thanks for reaching out. Order confirmations usually arrive within **10 minutes** [1]. If yours hasn't, check your spam folder or follow [Where's my confirmation email?](https://example.com/help/confirmation-email).",
-        '<p>Thanks for reaching out. Order confirmations usually arrive within <strong>10 minutes</strong>. If yours hasn&#39;t, check your spam folder or follow <a href="https://example.com/help/confirmation-email">Where&#39;s my confirmation email?</a>.</p>' +
-          '<ul><li><a href="https://example.com/help/confirmation-email">Where&#39;s my confirmation email?</a></li><li><a href="https://example.com/help/order-status">Track your order</a></li></ul>',
-      );
+      void aiAnswer(id, answerMarkdown, answerHtml);
 
       return json({ conversation, message: first }, 201);
     }
 
-    const thread = path.match(/^\/v1\/widget\/conversations\/([^/]+)\/(messages|seen|handoff|actions\/[^/]+)$/);
+    const thread = path.match(/^\/v1\/widget\/conversations\/([^/]+)\/(messages|seen|typing|handoff|actions\/[^/]+)$/);
     if (thread) {
       const [, id, action] = thread as unknown as [string, string, string];
       if (action === 'messages' && method === 'GET') {
@@ -219,6 +300,12 @@ export function createMockDesk() {
         void agentReply(id, 'Thanks, give me a moment to check that for you.');
 
         return json(sent, 201);
+      }
+      if (action === 'seen') {
+        const conversation = conversations.find((c) => c.id === id);
+        if (conversation) {
+          conversation.unread = 0;
+        }
       }
       if (action === 'handoff') {
         const conversation = conversations.find((c) => c.id === id);
@@ -247,7 +334,50 @@ export function createMockDesk() {
     fetcher,
     socketFactory,
     simulateAgentReply: () =>
-      deliver(msg(latestConversation(), 'outbound', 'Quick follow-up: your order has shipped and should arrive on Friday.', now(), { user: agent })),
+      deliver(
+        msg(
+          latestConversation(),
+          'outbound',
+          '',
+          now(),
+          {
+            user: agent,
+            html: '<p>Quick follow-up: your order has shipped and should arrive on <strong>Friday</strong>. <a href="https://example.com/orders/1042/tracking?carrier=ups">Track your parcel</a>, or write to orders@example.com.</p>',
+          },
+        ),
+      ),
+    simulateKeyBotReply: () =>
+      deliver(
+        msg(latestConversation(), 'outbound', 'Order #1042 left our warehouse this morning. You can change the delivery day at www.example.com/delivery.', now(), {
+          type: 'api',
+          bot: keyBot,
+        }),
+      ),
+    /** The visitor opens the link emailed to them; `merged`, the address was another contact's. */
+    simulateVerify: (merged = false) => {
+      if (!email || verified) {
+        return false;
+      }
+      const event = {
+        id: `e${++seq}`,
+        seq,
+        type: 'contact.verified',
+        occurred_at: now(),
+        data: { contact_id: contactId, verification: { status: 'verified', via: 'email', verified_at: now() }, merged },
+      };
+      if (merged) {
+        // The chat moved to the contact that has the address; this device starts over as a new visitor.
+        contactId = `contact-${Number(contactId.split('-')[1]) + 1}`;
+        email = null;
+        linkSentAt = null;
+        conversations.splice(0, conversations.length);
+      } else {
+        verified = true;
+      }
+      push('event', event);
+
+      return true;
+    },
     simulateAction: () =>
       deliver(
         msg(latestConversation(), 'outbound', 'I can resend the confirmation email to jamie@example.com.', now(), {
@@ -311,6 +441,22 @@ class MockSocket implements RealtimeSocket {
   channel() {
     return new MockChannel(this.registry);
   }
+}
+
+/** The AI agent's answer as it streams (markdown with a citation marker) and as openDesk stores it. */
+const answerMarkdown =
+  "Thanks for reaching out. Order confirmations usually arrive within 10 minutes [1]. If yours hasn't, check your spam folder ([how to find it](https://example.com/help/email/spam)) or share your order number and I'll look it up.";
+const answerHtml =
+  '<p>Thanks for reaching out. Order confirmations usually arrive within 10 minutes. If yours hasn&#39;t, check your spam folder (<a href="https://example.com/help/email/spam">how to find it</a>) or share your order number and I&#39;ll look it up.</p><ul><li><a href="https://example.com/help/orders/confirmation-emails">Order confirmation emails</a></li></ul>';
+
+/** What openDesk's HTMLToText leaves: the words, without tags or link addresses. */
+function stripTags(html: string): string {
+  return html
+    .replace(/<\/(p|li|ul|div)>/g, '\n')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, '&')
+    .trim();
 }
 
 function json(data: unknown, status = 200): Response {

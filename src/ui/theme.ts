@@ -17,6 +17,8 @@ export interface Palette {
   aiLine: string;
   danger: string;
   dangerSoft: string;
+  ok: string;
+  okSoft: string;
 }
 
 const light: Palette = {
@@ -34,6 +36,8 @@ const light: Palette = {
   aiLine: '#e4dcff',
   danger: '#dc2626',
   dangerSoft: '#fef2f2',
+  ok: '#15803d',
+  okSoft: '#ecfdf3',
 };
 
 const dark: Palette = {
@@ -51,6 +55,8 @@ const dark: Palette = {
   aiLine: '#372d52',
   danger: '#f87171',
   dangerSoft: '#2a1515',
+  ok: '#4ade80',
+  okSoft: '#12261a',
 };
 
 /** The widget's `radius` setting, in the same steps as the web widget. */

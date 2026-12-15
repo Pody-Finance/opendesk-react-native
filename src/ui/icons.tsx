@@ -187,3 +187,57 @@ export function SparkIcon({ color, size = 10 }: IconProps) {
     </Box>
   );
 }
+
+/** An envelope: a rounded box with the flap's V. */
+export function MailIcon({ color, size = 14 }: IconProps) {
+  const width = size * 0.78;
+  const flap = (width - 2 * stroke) / Math.SQRT2;
+
+  return (
+    <Box size={size}>
+      <View
+        style={{
+          width,
+          height: size * 0.6,
+          borderWidth: stroke,
+          borderColor: color,
+          borderRadius: size * 0.12,
+          overflow: 'hidden',
+          alignItems: 'center',
+        }}
+      >
+        <View
+          style={{
+            width: flap,
+            height: flap,
+            borderLeftWidth: stroke,
+            borderBottomWidth: stroke,
+            borderColor: color,
+            transform: [{ translateY: -flap / 2 }, { rotate: '-45deg' }],
+          }}
+        />
+      </View>
+    </Box>
+  );
+}
+
+/** A check mark. */
+export function CheckIcon({ color, size = 14 }: IconProps) {
+  const weight = stroke * 1.3;
+
+  return (
+    <Box size={size}>
+      <View
+        style={{
+          width: size * 0.32,
+          height: size * 0.62,
+          borderRightWidth: weight,
+          borderBottomWidth: weight,
+          borderColor: color,
+          borderBottomRightRadius: 1,
+          transform: [{ translateY: -size * 0.08 }, { rotate: '45deg' }],
+        }}
+      />
+    </Box>
+  );
+}

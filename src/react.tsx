@@ -1,4 +1,5 @@
 import { createContext, useContext, useEffect, useMemo, useRef, useSyncExternalStore, type ReactNode } from 'react';
+import { AppState } from 'react-native';
 import { OpenDesk, type AIReply, type OpenDeskState } from './client';
 import type { Conversation, Identity, Message } from './types';
 
@@ -39,6 +40,14 @@ export function OpenDeskProvider({ client, identity, autoBoot = true, children }
       client.boot().catch(() => undefined);
     }
   }, [client, autoBoot]);
+
+  // A conversation is read only while the app is in front of the visitor.
+  useEffect(() => {
+    client.setAppActive(AppState.currentState !== 'background' && AppState.currentState !== 'inactive');
+    const subscription = AppState.addEventListener('change', (state) => client.setAppActive(state === 'active'));
+
+    return () => subscription.remove();
+  }, [client]);
 
   return <OpenDeskContext.Provider value={client}>{children}</OpenDeskContext.Provider>;
 }

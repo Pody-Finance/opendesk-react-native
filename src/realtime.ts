@@ -38,6 +38,12 @@ export interface RealtimeHandlers {
   onStatus(connected: boolean): void;
   /** Fired when the socket comes back after a drop, so missed events can be fetched over REST. */
   onReconnect(): void;
+  /**
+   * Tells the team the visitor is writing (`POST /v1/widget/conversations/{id}/typing`). The
+   * gateway ignores typing pushed on the socket, so it goes through the API, which checks the
+   * conversation is the visitor's.
+   */
+  sendTyping?(conversationId: string): Promise<unknown>;
 }
 
 const TYPING_THROTTLE_MS = 3000;
@@ -112,14 +118,14 @@ export class OpenDeskRealtime {
     this.channel = channel;
   }
 
-  /** Tells agents the visitor is typing in a conversation; throttled to one push per 3s. */
+  /** Tells agents the visitor is typing in a conversation, at most every 3s, through `sendTyping`. */
   typing(conversationId: string): void {
     const now = Date.now();
-    if (!this.channel || now - this.lastTypingAt < TYPING_THROTTLE_MS) {
+    if (!this.channel || !this.handlers.sendTyping || now - this.lastTypingAt < TYPING_THROTTLE_MS) {
       return;
     }
     this.lastTypingAt = now;
-    this.channel.push('typing', { ticket_id: conversationId });
+    this.handlers.sendTyping(conversationId).catch(() => undefined);
   }
 
   typingDone(): void {
